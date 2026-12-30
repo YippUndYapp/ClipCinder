@@ -20,9 +20,9 @@ if (-not $notes) { throw "CHANGELOG.md has no section for version $version" }
 $separator = [char]0x1f
 $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=home$separator" +
     "--remap-path-prefix=$PSScriptRoot=.$separator-Ctarget-feature=+crt-static"
-Invoke-Checked { cmd /c "start /low /b /wait cargo build --release -j4" }
+Invoke-Checked { cmd /c "start /low /b /wait cargo build --release --locked -j4" }
 Push-Location streamdeck
-Invoke-Checked { cmd /c "start /low /b /wait cargo build --release -j4" }
+Invoke-Checked { cmd /c "start /low /b /wait cargo build --release --locked -j4" }
 Pop-Location
 
 $folder = 'streamdeck\com.clipcinder.streamdeck.sdPlugin'
@@ -37,7 +37,7 @@ foreach ($exe in 'target\release\clipcinder.exe', "$folder\clipcinder-deck.exe")
     if ($bytes -match "Users.$([regex]::Escape($env:USERNAME))|vcruntime140") { throw "$exe is not clean" }
 }
 
-$iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+$iscc = if ($env:ISCC) { $env:ISCC } else { "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" }
 Invoke-Checked { & $iscc -Q installer\setup.iss }
 
 # Both files belong to every release: the program updates from the first, people download the second by hand.
@@ -47,5 +47,5 @@ if (-not $Publish) { return 'Built. Nothing published.' }
 
 $file = New-TemporaryFile
 [IO.File]::WriteAllText($file, $notes)
-Invoke-Checked { gh release create "v$version" $files --repo YippUndYapp/ClipCinder --title "ClipCinder $version" --notes-file $file }
+Invoke-Checked { gh release create "v$version" $files --repo YippUndYapp/ClipCinder --title "ClipCinder $version" --notes-file $file --target (git rev-parse HEAD) }
 Remove-Item $file

@@ -7,9 +7,11 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows_sys::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, SYSTEMTIME};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, ReleaseDC,
+    BI_RGB, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, ReleaseDC,
 };
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
 use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
@@ -34,8 +36,8 @@ use windows_sys::Win32::UI::Shell::{
     SHFILEOPSTRUCTW, SHFileOperationW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, FindWindowW, GetForegroundWindow, GetIconInfo, GetSystemMetrics, HICON, ICONINFO, IsWindowVisible,
-    SM_CMONITORS, SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    DestroyIcon, EnumWindows, FindWindowW, GetClientRect, GetWindowThreadProcessId, IsIconic, IsWindow, GetForegroundWindow, GetIconInfo, GetSystemMetrics, HICON, ICONINFO, IsWindowVisible,
+    MONITORINFOF_PRIMARY, SM_CMONITORS, SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -337,6 +339,105 @@ pub fn monitor_count() -> u32 {
     unsafe { GetSystemMetrics(SM_CMONITORS) }.max(1) as u32
 }
 
+/// Whether one of these processes has a window, also a minimised one.
+pub fn has_window(pids: &[u32]) -> bool {
+    unsafe extern "system" fn look(window: HWND, search: LPARAM) -> BOOL {
+        // SAFETY: `search` is the tuple below, which outlives the enumeration.
+        let (pids, found) = unsafe { &mut *(search as *mut (&[u32], bool)) };
+        let mut area = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: the handle comes from the enumeration and the target is local.
+        let big = unsafe {
+            IsWindowVisible(window) != 0
+                && (IsIconic(window) != 0
+                    || (GetClientRect(window, &mut area) != 0 && area.right >= 320 && area.bottom >= 200))
+        };
+        *found |= big && pids.contains(&window_pid(window as usize));
+        1
+    }
+    let mut search = (pids, false);
+    // SAFETY: the callback only runs during this call.
+    unsafe { EnumWindows(Some(look), &mut search as *mut (&[u32], bool) as LPARAM) };
+    search.1
+}
+
+/// The window to record of these programs, with the size of its picture area. `current` is kept
+/// while it lasts, unless a larger one comes to the front; else the front one, else the largest.
+pub fn game_window(pids: &[u32], current: Option<usize>) -> Option<(usize, (u32, u32))> {
+    struct Search<'a> {
+        pids: &'a [u32],
+        found: Vec<(usize, (u32, u32))>,
+    }
+    unsafe extern "system" fn look(window: HWND, search: LPARAM) -> BOOL {
+        // SAFETY: `search` is the `Search` below, which outlives the enumeration.
+        let search = unsafe { &mut *(search as *mut Search) };
+        let mut area = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: the handle comes from the enumeration and the target is local.
+        let seen = unsafe {
+            IsWindowVisible(window) != 0 && IsIconic(window) == 0 && GetClientRect(window, &mut area) != 0
+        };
+        let size = (area.right.max(0) as u32, area.bottom.max(0) as u32);
+        // Anything smaller is a tooltip or a helper, not a game.
+        if seen && search.pids.contains(&window_pid(window as usize)) && size.0 >= 320 && size.1 >= 200 {
+            search.found.push((window as usize, size));
+        }
+        1
+    }
+    let mut search = Search { pids, found: Vec::new() };
+    // SAFETY: the callback only runs during this call.
+    unsafe { EnumWindows(Some(look), &mut search as *mut Search as LPARAM) };
+    let area = |w: &(usize, (u32, u32))| u64::from(w.1.0) * u64::from(w.1.1);
+    let with = |handle| search.found.iter().copied().find(|w| Some(w.0) == handle);
+    let (kept, front) = (with(current), with(Some(front_window())));
+    match (kept, front) {
+        // Another game in front, or the same game's bigger window.
+        (Some(kept), Some(front))
+            if window_pid(front.0) != window_pid(kept.0) || area(&front) > area(&kept) =>
+        {
+            Some(front)
+        }
+        _ => kept.or(front).or_else(|| search.found.iter().copied().max_by_key(area)),
+    }
+}
+
+pub fn window_pid(window: usize) -> u32 {
+    let mut pid = 0;
+    // SAFETY: any value may be asked about and the target is local.
+    unsafe { GetWindowThreadProcessId(window as HWND, &mut pid) };
+    pid
+}
+
+pub fn minimized(window: usize) -> bool {
+    // SAFETY: any value may be asked about.
+    unsafe { IsIconic(window as HWND) != 0 }
+}
+
+pub fn window_exists(window: usize) -> bool {
+    // SAFETY: any value may be asked about.
+    unsafe { IsWindow(window as HWND) != 0 }
+}
+
+/// Handle and size of the monitor at `index`. The primary one comes first, as in the capture's count.
+pub fn monitor(index: u32) -> Option<(usize, (u32, u32))> {
+    unsafe extern "system" fn add(monitor: HMONITOR, _: HDC, area: *mut RECT, list: LPARAM) -> BOOL {
+        // SAFETY: `list` is the vector below, Windows passes a valid rectangle and `info` says its size.
+        unsafe {
+            let area = *area;
+            let size = ((area.right - area.left) as u32, (area.bottom - area.top) as u32);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let primary = GetMonitorInfoW(monitor, &mut info) != 0 && info.dwFlags & MONITORINFOF_PRIMARY != 0;
+            let list = &mut *(list as *mut Vec<(usize, (u32, u32))>);
+            let at = if primary { 0 } else { list.len() };
+            list.insert(at, (monitor as usize, size));
+        }
+        1
+    }
+    let mut list: Vec<(usize, (u32, u32))> = Vec::new();
+    // SAFETY: the callback only runs during this call.
+    unsafe { EnumDisplayMonitors(null_mut(), null(), Some(add), &mut list as *mut _ as LPARAM) };
+    list.get(index as usize).copied()
+}
+
 /// The window the user is looking at; only good for noticing that it changed.
 pub fn front_window() -> usize {
     // SAFETY: takes no arguments.
@@ -456,6 +557,11 @@ pub fn exe_icon(path: &str) -> Option<(usize, Vec<u8>)> {
 /// Windows' own dialog for choosing a picture; blocks until it is closed.
 pub fn pick_program() -> Option<String> {
     pick_file(t("Programm"), "*.exe")
+}
+
+/// The Explorer-style folder dialog, opened at `start`.
+pub fn pick_folder(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new().set_directory(start).pick_folder()
 }
 
 pub fn pick_backup() -> Option<String> {

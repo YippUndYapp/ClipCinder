@@ -106,6 +106,8 @@ impl Art {
 
 #[derive(Default)]
 pub struct PlaytimePage {
+    /// A game whose own page was asked for.
+    pub opened: Option<String>,
     programs: Vec<String>,
     art: Option<Art>,
     selected: Option<String>,
@@ -292,6 +294,7 @@ impl PlaytimePage {
         notice: &mut String,
     ) -> bool {
         let mut changed = self.chosen_picture(draft);
+        let name = self.shown(state);
         let art = self.art.get_or_insert_with(|| Art::new(ui.ctx().clone()));
         art.collect(ui.ctx());
         let today = playtime::today();
@@ -302,17 +305,6 @@ impl PlaytimePage {
             });
             return self.manage(ui, state, draft, notice) || changed;
         }
-        // Shown first: the chosen game, else the running one, else the one played last.
-        let name = self
-            .selected
-            .clone()
-            .filter(|n| state.playtime.games.contains_key(n))
-            .or_else(|| state.running.iter().map(|g| g.name.clone()).find(|n| state.playtime.games.contains_key(n)))
-            .or_else(|| {
-                let latest = state.playtime.games.iter().max_by_key(|(_, e)| (e.last_day(), e.seconds));
-                latest.map(|(n, _)| n.clone())
-            })
-            .unwrap_or_default();
         let entry = &state.playtime.games[&name];
         art.want(&name, entry, draft);
 
@@ -336,9 +328,6 @@ impl PlaytimePage {
             };
             figure(ui, &last, t("zuletzt gespielt"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(theme::primary(theme::icon::SHARE, t("Teilen"))).clicked() {
-                    self.share.open = Some(Kind::Game);
-                }
                 if let Some(plain) = name.strip_prefix(games::OWN_MARK)
                     && ui.button(t("Umbenennen")).clicked()
                 {
@@ -413,8 +402,7 @@ impl PlaytimePage {
                 line(ui, top.left_bottom() + vec2(0.0, 25.0), 150.0, &time, 12.0, theme::MUTED);
                 if response.on_hover_text(title).clicked() {
                     self.selected = Some((*game).to_string());
-                    // Up to the banner, which now shows this game.
-                    ui.scroll_to_rect(banner_rect, Some(egui::Align::Min));
+                    self.opened = self.selected.clone();
                     ui.ctx().request_repaint();
                 }
             }
@@ -423,9 +411,27 @@ impl PlaytimePage {
         egui::CollapsingHeader::new(t("Spiele verwalten"))
             .open(self.to_manage.then_some(true))
             .show(ui, |ui| changed |= self.manage(ui, state, draft, notice));
-        let before = draft.share.clone();
-        self.share_dialog(ui.ctx(), state, draft, shared, &name, &today);
-        changed || before != draft.share
+        changed
+    }
+
+    /// The game on the banner: the chosen one, else the running one, else the one played last.
+    fn shown(&self, state: &State) -> String {
+        let games = &state.playtime.games;
+        self.selected
+            .clone()
+            .filter(|n| games.contains_key(n))
+            .or_else(|| state.running.iter().map(|g| g.name.clone()).find(|n| games.contains_key(n)))
+            .or_else(|| games.iter().max_by_key(|(_, e)| (e.last_day(), e.seconds)).map(|(n, _)| n.clone()))
+            .unwrap_or_default()
+    }
+
+    pub fn sharing(&self) -> bool {
+        self.share.open.is_some()
+    }
+
+    /// Opens the share window for one game, from its own page.
+    pub fn share_game(&mut self, name: &str) {
+        (self.selected, self.share.open) = (Some(name.into()), Some(Kind::Game));
     }
 
     /// Takes over the file the user picked, once the dialog is closed.
@@ -445,22 +451,18 @@ impl PlaytimePage {
         changed
     }
 
-    fn share_dialog(
-        &mut self,
-        ctx: &egui::Context,
-        state: &State,
-        draft: &mut Config,
-        shared: &Shared,
-        name: &str,
-        today: &str,
-    ) {
+    pub fn share_dialog(&mut self, ctx: &egui::Context, state: &State, draft: &mut Config, shared: &Shared) {
+        let (name, today) = (self.shown(state), &playtime::today());
+        let name = name.as_str();
         let (Some(kind), Some(art)) = (self.share.open, self.art.as_mut()) else { return };
+        let Some(entry) = state.playtime.games.get(name) else { return };
+        art.want(name, entry, draft);
+        art.collect(ctx);
         let period = self.period;
         let ranking = state.playtime.ranking(period, today);
         for (game, entry, _) in ranking.iter().take(CARD_GAMES) {
             art.want(game, entry, draft);
         }
-        let entry = &state.playtime.games[name];
         let wanted: Vec<(&str, u64)> = match kind {
             Kind::Game => vec![(name, entry.seconds)],
             Kind::Top => ranking.iter().take(CARD_GAMES).map(|g| (g.0, g.2)).collect(),

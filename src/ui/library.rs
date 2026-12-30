@@ -4,6 +4,8 @@ use crate::i18n::{t, tf};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +16,7 @@ use crate::config::{Config, own_names};
 use crate::engine::{Shared, State, Upload};
 use crate::games::OWN_MARK;
 use crate::media::{self, Clip, Export, Info, Target};
+use crate::{artwork, i18n, playtime};
 use crate::player::{self, Player};
 use crate::playtime::{Period, format_duration};
 use crate::sounds::{self, Tone};
@@ -27,7 +30,7 @@ const STRIP: [usize; 2] = [160, 90];
 const STRIP_COUNT: usize = 12;
 const PREVIEW: [usize; 2] = [960, 540];
 
-/// File, position in tenths of a second, size.
+/// File, position in milliseconds, size.
 type Key = (PathBuf, u32, [usize; 2]);
 
 /// Decodes preview pictures off the UI thread, newest request first.
@@ -61,7 +64,7 @@ impl Frames {
                     });
                 }
                 let Some(key) = pending.pop() else { continue };
-                let pixels = media::frame(&key.0, key.1 as f64 / 10.0, key.2[0], key.2[1]);
+                let pixels = media::frame(&key.0, key.1 as f64 / 1000.0, key.2[0], key.2[1]);
                 if results.send((key, pixels)).is_err() {
                     return;
                 }
@@ -115,6 +118,7 @@ struct Editor {
     /// Per audio track: kept and volume.
     tracks: Vec<(bool, f32)>,
     share_limit: Option<u32>,
+    waves: Waves,
     name: String,
     renaming: bool,
     /// A timeline handle has the keyboard focus.
@@ -131,7 +135,9 @@ impl Editor {
     fn new(clip: Clip) -> Self {
         let info = media::info(&clip.path).unwrap_or_default();
         let name = clip.path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        let waves = Waves::read(clip.path.clone(), info.tracks.len(), info.seconds);
         Self {
+            waves,
             end: info.seconds,
             tracks: vec![(true, 1.0); info.tracks.len()],
             share_limit: Some(10),
@@ -168,6 +174,15 @@ impl Editor {
         }
     }
 
+    /// Pauses and moves by whole frames.
+    fn step(&mut self, frames: i64) {
+        (self.player, self.resume) = (None, false);
+        let fps = self.info.fps.max(1.0);
+        let last = (self.info.seconds * fps).ceil() - 1.0;
+        let frame = ((self.position * fps).round() + frames as f64).min(last).max(0.0);
+        (self.position, self.video) = (frame / fps, None);
+    }
+
     fn seek(&mut self, handle: timeline::Handle, time: f64, dragging: bool) {
         self.resume |= self.player.take().is_some();
         let length = self.info.seconds;
@@ -188,7 +203,46 @@ impl Editor {
     }
 }
 
+/// The editor's waveforms, filled by a thread of its own as a long recording takes a moment.
+struct Waves {
+    peaks: Arc<OnceLock<Vec<Vec<f32>>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Waves {
+    fn read(path: PathBuf, tracks: usize, seconds: f64) -> Self {
+        let (peaks, stop) = (Arc::new(OnceLock::new()), Arc::new(AtomicBool::new(false)));
+        let (found, stopped) = (peaks.clone(), stop.clone());
+        let thread = thread::spawn(move || {
+            let _ = found.set(player::waveforms(&path, tracks, seconds, &stopped));
+        });
+        Self { peaks, stop, thread: Some(thread) }
+    }
+}
+
+/// Closing the editor frees the file, so it can be renamed or deleted right away.
+impl Drop for Waves {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The page of one game, reached from the playtime library.
+struct GamePage {
+    name: String,
+    /// Filled by a thread of its own, as it may ask online.
+    about: Option<Arc<OnceLock<artwork::About>>>,
+    /// The newest clip, playing without sound.
+    feature: Option<(PathBuf, Player)>,
+    picture: Option<TextureHandle>,
+}
+
 pub struct Library {
+    game_page: Option<GamePage>,
     clips: Vec<Clip>,
     seen_version: Option<(u64, PathBuf, std::collections::BTreeMap<String, String>)>,
     search: String,
@@ -272,6 +326,7 @@ fn clock(seconds: f64) -> String {
 impl Library {
     pub fn new(ctx: egui::Context) -> Self {
         Self {
+            game_page: None,
             clips: Vec::new(),
             seen_version: None,
             search: String::new(),
@@ -367,9 +422,27 @@ impl Library {
         }
     }
 
+    pub fn show_game(&mut self, name: String) {
+        self.editor = None;
+        self.game_page = Some(GamePage { name, about: None, feature: None, picture: None });
+    }
+
+    pub fn shows_game(&self) -> bool {
+        self.game_page.is_some()
+    }
+
+    pub fn close_game(&mut self) {
+        if self.game_page.take().is_some() {
+            self.editor = None;
+        }
+    }
+
     /// Stops sound and picture, for when the editor goes out of sight.
     pub fn pause(&mut self) {
         self.hover = None;
+        if let Some(page) = &mut self.game_page {
+            page.feature = None;
+        }
         if let Some(editor) = &mut self.editor {
             editor.player = None;
         }
@@ -382,6 +455,14 @@ impl Library {
         let free = editor.grip_focused || ui.memory(|m| m.focused().is_none());
         if free && ui.input(|i| i.key_pressed(egui::Key::Space)) {
             editor.toggle();
+        }
+        // Arrow keys step through the frames, unless a handle or a field has them.
+        if ui.memory(|m| m.focused().is_none()) {
+            let step = |key| ui.input(|i| i.num_presses(key)) as i64;
+            let frames = step(egui::Key::ArrowRight) - step(egui::Key::ArrowLeft);
+            if frames != 0 {
+                editor.step(frames);
+            }
         }
         let Some(player) = &mut editor.player else { return };
         if let Some(pixels) = player.picture() {
@@ -440,8 +521,16 @@ impl Library {
         // Only a card that is still under the mouse takes its preview over; the rest is dropped.
         self.previous = self.hover.take();
         match self.editor.take() {
-            Some(editor) => self.editor = self.edit(ui, editor, draft, shared),
-            None => self.grid(ui, state, draft, shared, art),
+            Some(editor) => {
+                if let Some(page) = &mut self.game_page {
+                    page.feature = None;
+                }
+                self.editor = self.edit(ui, editor, draft, shared);
+            }
+            None => match self.game_page.take() {
+                Some(page) => self.game_page = self.game_view(ui, page, state, draft, shared, art),
+                None => self.grid(ui, state, draft, shared, art),
+            },
         }
         self.previous = None;
         self.ask_to_delete(ui.ctx(), draft, shared);
@@ -475,6 +564,9 @@ impl Library {
         self.deleting = None;
         // Players hold the file open.
         (self.editor, self.hover, self.previous) = (None, None, None);
+        if let Some(page) = &mut self.game_page {
+            page.feature = None;
+        }
         let gone = match for_good {
             true => std::fs::remove_file(&path).is_ok(),
             false => win::recycle(&path),
@@ -608,6 +700,10 @@ impl Library {
             return;
         }
 
+        self.cards(ui, &shown, draft, shared);
+    }
+
+    fn cards(&mut self, ui: &mut egui::Ui, shown: &[Clip], draft: &mut Config, shared: &Shared) {
         let gap = theme::GAP;
         let columns = ((ui.available_width() + gap) / (270.0 + gap)).floor().max(1.0) as usize;
         let width = ((ui.available_width() - gap * (columns - 1) as f32) / columns as f32).floor();
@@ -619,6 +715,150 @@ impl Library {
                 }
             }
         });
+    }
+
+    /// Cover, newest clip and figures of one game, its description and all its clips.
+    fn game_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        mut page: GamePage,
+        state: &State,
+        draft: &mut Config,
+        shared: &Shared,
+        art: &mut PlaytimePage,
+    ) -> Option<GamePage> {
+        let entry = state.playtime.games.get(&page.name)?;
+        // Escape belongs to the share window while that is open.
+        let mut back = !art.sharing() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        ui.horizontal(|ui| {
+            back |= theme::icon_button(ui, theme::icon::BACK, t("Zurück zur Spielzeit")).clicked();
+            ui.add_space(4.0);
+            ui.label(theme::headline(page.name.strip_prefix(OWN_MARK).unwrap_or(&page.name), 22.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(theme::primary(theme::icon::SHARE, t("Teilen"))).clicked() {
+                    art.share_game(&page.name);
+                }
+            });
+        });
+        // Clips are named after their game without the characters a file name cannot hold.
+        let file_name: String =
+            page.name.chars().map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+        let clips: Vec<Clip> =
+            self.clips.iter().filter(|c| c.game == page.name || c.game == file_name).cloned().collect();
+        let latest = clips.iter().find(|c| !c.is_picture).map(|c| c.path.clone());
+
+        let width = ui.available_width();
+        // Cover 2:3 and video 16:9 side by side; the figures take what is left.
+        let height = ((width - 260.0 - 2.0 * theme::GAP) / (2.0 / 3.0 + 16.0 / 9.0)).clamp(180.0, 440.0).floor();
+        let tile = egui::vec2((height * 2.0 / 3.0).floor(), height);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::GAP;
+            let (rect, _) = ui.allocate_exact_size(tile, egui::Sense::hover());
+            ui.painter().rect_filled(rect, 10, theme::CARD);
+            if let Some(cover) = art.cover(ui.ctx(), &page.name, entry, draft) {
+                crate::ui::playtime::picture(ui, &cover, rect, 10);
+            }
+
+            let video = egui::vec2((height * 16.0 / 9.0).floor(), height);
+            let (rect, response) = ui.allocate_exact_size(video, egui::Sense::click());
+            ui.painter().rect_filled(rect, 12, Color32::BLACK);
+            match &latest {
+                Some(path) => {
+                    let done = self.lengths.get(path).zip(page.feature.as_ref()).is_some_and(|(s, f)| f.1.position() >= s);
+                    // From the start again once it is through, or when a newer clip arrived.
+                    if done || page.feature.as_ref().is_none_or(|(playing, _)| playing != path) {
+                        page.feature = Player::start(path, 0.0, &[]).ok().map(|p| (path.clone(), p));
+                    }
+                    if let Some(pixels) = page.feature.as_mut().and_then(|(_, p)| p.picture()) {
+                        let image = egui::ColorImage::from_rgba_unmultiplied(player::SIZE, &pixels);
+                        match &mut page.picture {
+                            Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                            None => {
+                                page.picture =
+                                    Some(ui.ctx().load_texture("feature", image, egui::TextureOptions::LINEAR))
+                            }
+                        }
+                    }
+                    if let Some(texture) = &page.picture {
+                        // Whole picture, never stretched.
+                        let fit = (rect.width() / 16.0).min(rect.height() / 9.0);
+                        let shown = egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 9.0) * fit);
+                        egui::Image::new((texture.id(), shown.size())).corner_radius(12).paint_at(ui, shown);
+                    }
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                    if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.editor = clips.iter().find(|c| &c.path == path).cloned().map(Editor::new);
+                    }
+                }
+                None => {
+                    page.feature = None;
+                    let font = egui::FontId::proportional(14.0);
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, t("Noch keine Clips"), font, theme::MUTED);
+                }
+            }
+
+            ui.vertical(|ui| {
+                theme::card().inner_margin(16).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height((height - 32.0).max(0.0));
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let today = playtime::today();
+                    let running = state.running.iter().any(|g| g.name == page.name);
+                    let last = match entry.last_day() {
+                        _ if running => t("Jetzt").to_string(),
+                        Some(day) if day == today => t("Heute").to_string(),
+                        Some(day) => i18n::date(day),
+                        None => "–".to_string(),
+                    };
+                    let figures = [
+                        (format_duration(entry.seconds), t("insgesamt")),
+                        (last, t("zuletzt gespielt")),
+                        (format_duration(entry.seconds_in(Period::Week, &today)), Period::Week.name()),
+                        (clips.len().to_string(), t("Clips und Bilder")),
+                    ];
+                    for (value, label) in figures {
+                        ui.label(theme::headline(value, 24.0));
+                        ui.label(theme::muted(label).size(12.0));
+                        ui.add_space(8.0);
+                    }
+                });
+            });
+        });
+
+        let about = page.about.get_or_insert_with(|| {
+            let found = Arc::new(OnceLock::new());
+            let (slot, name, exe, online) = (found.clone(), page.name.clone(), entry.path.clone(), draft.online_art);
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let name = name.strip_prefix(OWN_MARK).unwrap_or(&name);
+                let _ = slot.set(artwork::about(name, &exe, online));
+                ctx.request_repaint();
+            });
+            found
+        });
+        if let Some(about) = about.get() {
+            if !about.text.is_empty() {
+                ui.scope(|ui| {
+                    ui.set_max_width(760.0);
+                    ui.label(theme::muted(&about.text));
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                for genre in &about.genres {
+                    egui::Frame::new()
+                        .fill(theme::RAISED)
+                        .corner_radius(12)
+                        .inner_margin(egui::Margin::symmetric(12, 4))
+                        .show(ui, |ui| ui.label(genre));
+                }
+            });
+        }
+
+        if !clips.is_empty() {
+            ui.label(theme::headline(t("Deine Clips"), 18.0));
+            self.cards(ui, &clips, draft, shared);
+        }
+        (!back).then_some(page)
     }
 
     /// Picture with its length, name and details below, then what you can do with it.
@@ -811,7 +1051,8 @@ impl Library {
         // The video gets all the room that the cut and save cards below leave.
         ui.horizontal_top(|ui| {
             const SIDE: f32 = 300.0;
-            let height = (ui.ctx().content_rect().height() - if editor.renaming { 396.0 } else { 352.0 }).max(220.0);
+            let height = ui.ctx().content_rect().height() - if editor.renaming { 396.0 } else { 352.0 };
+            let height = (height - editor.info.tracks.len() as f32 * timeline::LANE).max(220.0);
             let width = (ui.available_width() - SIDE - theme::GAP).min(height * 16.0 / 9.0);
             let size = egui::vec2(width.floor(), (width * 9.0 / 16.0).floor());
             ui.spacing_mut().item_spacing.x = theme::GAP;
@@ -820,7 +1061,8 @@ impl Library {
             let still = match &editor.video {
                 Some(video) if editor.player.is_some() || editor.video_at == editor.position => Some(video.clone()),
                 _ => {
-                    let at = (editor.position * 10.0) as u32;
+                    // Rounded down, so a step lands on that very frame.
+                    let at = (editor.position * 1000.0) as u32;
                     self.frames.preview(ui.ctx(), (editor.clip.path.clone(), at, PREVIEW))
                 }
             };
@@ -871,7 +1113,19 @@ impl Library {
             let strip: Vec<_> = (0..STRIP_COUNT)
                 .map(|i| {
                     let at = editor.info.seconds * (i as f64 + 0.5) / STRIP_COUNT as f64;
-                    self.frames.get(ui.ctx(), (editor.clip.path.clone(), (at * 10.0) as u32, STRIP))
+                    self.frames.get(ui.ctx(), (editor.clip.path.clone(), (at * 1000.0) as u32, STRIP))
+                })
+                .collect();
+            let waves = editor.waves.peaks.get();
+            if waves.is_none() {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+            let lanes: Vec<_> = (editor.info.tracks.iter().zip(&editor.tracks))
+                .enumerate()
+                .map(|(i, (name, (keep, volume)))| timeline::Lane {
+                    name,
+                    peaks: waves.and_then(|w| w.get(i)).map_or(&[], Vec::as_slice),
+                    gain: if *keep { *volume } else { 0.0 },
                 })
                 .collect();
             let change = timeline::show(
@@ -882,6 +1136,8 @@ impl Library {
                 editor.position,
                 &editor.info.bookmarks,
                 &strip,
+                &lanes,
+                1.0 / editor.info.fps.max(1.0),
             );
             editor.grip_focused = change.focused;
             if let Some((handle, time)) = change.moved {
@@ -895,8 +1151,14 @@ impl Library {
                     true => (theme::icon::PAUSE, t("Pause (Leertaste)")),
                     false => (theme::icon::PLAY, t("Abspielen (Leertaste)")),
                 };
+                if theme::icon_button(ui, theme::icon::FRAME_BACK, t("Ein Bild zurück (Pfeil links)")).clicked() {
+                    editor.step(-1);
+                }
                 if theme::icon_button(ui, code, name).clicked() {
                     editor.toggle();
+                }
+                if theme::icon_button(ui, theme::icon::FRAME_NEXT, t("Ein Bild vor (Pfeil rechts)")).clicked() {
+                    editor.step(1);
                 }
                 ui.label(theme::headline(clock(editor.position), 15.0));
                 ui.label(theme::muted(tf("von {0}", &[&clock(editor.info.seconds)])));

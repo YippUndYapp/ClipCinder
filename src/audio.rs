@@ -136,8 +136,10 @@ fn session(
     stop: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let pid = target.load(Ordering::Relaxed);
-    let per_process = matches!(source, Source::App(_) | Source::Game | Source::Music);
+    let per_process = matches!(source, Source::App(_) | Source::Game | Source::Music | Source::Everything);
     let mut client = match source {
+        // Loopback of every process but this one, whichever output device each of them uses.
+        Source::Everything => AudioClient::new_application_loopback_client(std::process::id(), false).join()?,
         Source::Desktop(name) => device(Direction::Render, name.as_deref())?,
         Source::Microphone(name) => device(Direction::Capture, name.as_deref())?,
         Source::App(_) | Source::Game | Source::Music if pid == 0 => return Ok(()),

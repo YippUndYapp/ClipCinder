@@ -37,7 +37,7 @@ fn offer_update(app: &mut ui::App) {
 }
 
 /// File name and what has to be set up before the picture is taken.
-const SHOTS: [(&str, Setup); 87] = [
+const SHOTS: [(&str, Setup); 88] = [
     ("clips", |app, _| app.show_page(Page::Library)),
     ("aufnahme", |_, state| {
         state.buffering = true;
@@ -205,6 +205,10 @@ const SHOTS: [(&str, Setup); 87] = [
         app.playtime.select(None);
     }),
     ("spielzeit-klick", |app, _| app.playtime.select(None)),
+    ("spielseite", |app, _| {
+        app.show_page(Page::Playtime);
+        app.library().show_game("World of Warcraft".into());
+    }),
     ("spielzeit-deadlock", |app, _| app.playtime.select(Some("Deadlock"))),
     ("spielzeit-ohne-bild", |app, _| app.playtime.select(Some("(+) Mein Indie-Spiel"))),
     ("teilen-spiel", |app, _| {

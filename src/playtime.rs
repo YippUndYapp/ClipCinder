@@ -368,6 +368,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The backups lie beside the program: no update and no uninstall may clear anything away there.
+    #[test]
+    fn the_setup_deletes_no_files() {
+        let setup = include_str!("../installer/setup.iss");
+        for word in ["[InstallDelete]", "[UninstallDelete]", "DelTree", "DeleteFile"] {
+            assert!(!setup.contains(word), "{word}");
+        }
+    }
+
     #[test]
     fn backups_are_daily_and_three() {
         let base = std::env::temp_dir().join(format!("clipcinder-backup-{}", std::process::id()));

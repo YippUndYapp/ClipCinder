@@ -95,6 +95,107 @@ pub fn load(name: &str, exe: &str, custom: &CustomArt, online: bool) -> Pictures
     }
 }
 
+/// What a game is about, in the interface's language.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct About {
+    pub text: String,
+    pub genres: Vec<String>,
+}
+
+/// From the Steam shop, else Wikipedia. Kept beside the pictures, so a game is asked for once.
+pub fn about(name: &str, exe: &str, online: bool) -> About {
+    let language = crate::i18n::code();
+    let folder = cache_folder(name);
+    let file = folder.join(format!("about-{language}.json"));
+    if let Some(kept) = std::fs::read(&file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()) {
+        return kept;
+    }
+    if !online {
+        return About::default();
+    }
+    let found = match steam_about(name, exe, language) {
+        Ok(Some(about)) => Ok(about),
+        other => wikipedia_about(name, language).and_then(|text| {
+            // Steam not answering is a reason to ask again, not to keep an empty page.
+            let about = About { text: text.unwrap_or_default(), genres: Vec::new() };
+            if about.text.is_empty() { other.map(|_| about) } else { Ok(about) }
+        }),
+    };
+    let Ok(about) = found else { return About::default() };
+    if std::fs::create_dir_all(&folder).is_ok() {
+        let _ = std::fs::write(file, serde_json::to_vec(&about).unwrap_or_default());
+    }
+    about
+}
+
+fn steam_about(name: &str, exe: &str, language: &str) -> Result<Option<About>, ()> {
+    let local = steam_folder(exe)
+        .and_then(|(steamapps, folder)| vdf_value(&steam_manifest(steamapps, folder)?, "appid")?.parse::<u64>().ok());
+    let id = match local {
+        Some(id) => Some(id),
+        None => {
+            let query = [("term", name), ("l", "english"), ("cc", "us")];
+            let reply = ask("https://store.steampowered.com/api/storesearch/", &query)?;
+            reply["items"].as_array().and_then(|items| {
+                items.iter().find(|i| i["name"].as_str().is_some_and(|n| plain(n) == plain(name)))?["id"].as_u64()
+            })
+        }
+    };
+    let Some(id) = id else { return Ok(None) };
+    let shop = match language {
+        "de" => "german",
+        "fr" => "french",
+        "es" => "spanish",
+        "it" => "italian",
+        "pt" => "brazilian",
+        "ru" => "russian",
+        "ko" => "koreana",
+        "zh-CN" => "schinese",
+        "zh-TW" => "tchinese",
+        _ => "english",
+    };
+    let id = id.to_string();
+    let reply = ask("https://store.steampowered.com/api/appdetails", &[("appids", &id), ("l", shop)])?;
+    let data = &reply[&id]["data"];
+    let genres = data["genres"].as_array().into_iter().flatten().filter_map(|g| g["description"].as_str());
+    Ok(data["short_description"].as_str().map(|text| About {
+        text: unescape(text),
+        genres: genres.take(5).map(unescape).collect(),
+    }))
+}
+
+fn wikipedia_about(name: &str, language: &str) -> Result<Option<String>, ()> {
+    let site = format!("https://{}.wikipedia.org/w/api.php", language.split('-').next().unwrap_or("en"));
+    let query = [
+        ("action", "query"),
+        ("format", "json"),
+        ("generator", "search"),
+        ("gsrsearch", name),
+        ("gsrlimit", "5"),
+        ("prop", "extracts"),
+        ("exintro", "1"),
+        ("explaintext", "1"),
+        ("exsentences", "3"),
+        ("variant", language),
+    ];
+    let reply = ask(&site, &query)?;
+    Ok(reply["query"]["pages"].as_object().and_then(|pages| {
+        pages.values().find_map(|page| {
+            // Only the article of that very name; "Name (video game)" counts in any language.
+            let title = page["title"].as_str()?;
+            let title = title.split_once(" (").map_or(title, |(start, _)| start);
+            let text = page["extract"].as_str().filter(|t| !t.is_empty())?;
+            (plain(title) == plain(name)).then(|| text.trim().to_string())
+        })
+    }))
+}
+
+/// The few characters the shop writes as HTML.
+fn unescape(text: &str) -> String {
+    let text = text.replace("<br>", " ").replace("&quot;", "\"").replace("&#39;", "'");
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
 /// Forgets what was downloaded, so the next `load` searches again.
 pub fn forget(name: &str) {
     let _ = std::fs::remove_dir_all(cache_folder(name));

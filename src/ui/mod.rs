@@ -308,6 +308,7 @@ impl App {
         self.page = page;
         self.library.pause();
         self.settings.leave();
+        self.library.close_game();
         match page {
             Page::Library => self.library.close(),
             Page::Settings(Section::Audio) => self.settings.reload_choices(),
@@ -603,10 +604,20 @@ impl eframe::App for App {
             }
             egui::ScrollArea::vertical().id_salt(self.page).auto_shrink(false).show(ui, |ui| match self.page {
                 Page::Library => self.library.show(ui, &state, &mut self.draft, &self.shared, &mut self.playtime),
+                _ if self.library.shows_game() => {
+                    self.library.show(ui, &state, &mut self.draft, &self.shared, &mut self.playtime)
+                }
                 _ => {
                     self.playtime.show(ui, &state, &mut self.draft, &self.shared, &mut self.notice);
+                    if let Some(name) = self.playtime.opened.take() {
+                        self.library.show_game(name);
+                        ui.scroll_to_rect(ui.min_rect(), Some(egui::Align::Min));
+                    }
                 }
             });
+            if self.page == Page::Playtime {
+                self.playtime.share_dialog(ui.ctx(), &state, &mut self.draft, &self.shared);
+            }
         });
         // A GIF being fetched or saved is finished even after its window was closed.
         self.playtime.poll(&mut self.draft, &self.shared);

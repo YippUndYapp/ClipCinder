@@ -11,14 +11,20 @@ use std::time::{Duration, Instant};
 
 use crate::audio::{self, Channel, SharedQueue};
 use crate::config::{Config, Track};
-use crate::i18n::tf;
+use crate::i18n::{t, tf};
 use crate::win;
 
 const SEGMENT_SECONDS: u32 = 2;
+/// Window capture starts its pictures a little later still than screen capture (measured with a test
+/// window that flashes and beeps).
+const WINDOW_LEAD_MS: u32 = 50;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Video {
+    /// A whole monitor.
     Screen,
+    /// One game window; the size is that of its picture area.
+    Window { handle: usize, size: (u32, u32) },
     #[cfg(test)]
     TestPattern,
 }
@@ -82,6 +88,10 @@ pub struct Recorder {
     /// Process to record per track, for app and game sources.
     pub targets: Vec<Arc<AtomicU32>>,
     errors: Arc<Mutex<String>>,
+    /// What this run takes its pictures from.
+    pub video: Video,
+    /// All tracks are written as one.
+    single: bool,
 }
 
 impl Recorder {
@@ -96,23 +106,20 @@ impl Recorder {
         let fps = config.fps;
         let mut command = ffmpeg();
         command.current_dir(dir);
-        let source = match video {
-            Video::Screen => format!("ddagrab=output_idx={}:framerate={fps}", config.monitor),
-            #[cfg(test)]
-            Video::TestPattern => format!("testsrc2=size=1280x720:rate={fps},realtime"),
-        };
-        // libx264 cannot take GPU frames directly.
-        let download = match video {
-            Video::Screen if encoder == "libx264" => ",hwdownload,format=bgra,format=yuv420p",
-            Video::Screen if encoder == "h264_qsv" => ",hwdownload,format=bgra,format=nv12",
-            _ => "",
-        };
-        let mut filter = format!("{source}{download}[v]");
-        let tracks = config.active_tracks();
+        let mut filter = picture_source(video, config, encoder) + "[v]";
+        let tracks = config.recorded_tracks();
+        let single = config.single_track && tracks.len() > 1;
         let channels = tracks.len() * 2;
+        let outputs = if single { 1 } else { tracks.len() };
         if channels > 0 {
             command.args(["-f", "s16le", "-ar", "48000"]);
             command.args(["-ch_layout", &format!("{channels}C"), "-i", "pipe:0"]);
+        }
+        if single {
+            let side = |s: usize| (0..tracks.len()).map(|i| format!("c{}", i * 2 + s)).collect::<Vec<_>>().join("+");
+            // Summed at full loudness; the limiter keeps loud moments from crackling.
+            filter += &format!(";[0:a]pan=stereo|c0={}|c1={},alimiter=limit=0.95:level=false[a0]", side(0), side(1));
+        } else if channels > 0 {
             let inputs: String = (0..tracks.len()).map(|i| format!("[in{i}]")).collect();
             filter += &format!(";[0:a]asplit={}{inputs}", tracks.len());
             for i in 0..tracks.len() {
@@ -120,7 +127,7 @@ impl Recorder {
             }
         }
         command.args(["-filter_complex", &filter, "-map", "[v]"]);
-        for i in 0..tracks.len() {
+        for i in 0..outputs {
             command.args(["-map", &format!("[a{i}]")]);
         }
         let bitrate = format!("{}M", config.bitrate_mbit);
@@ -133,6 +140,8 @@ impl Recorder {
         };
         command.args(["-c:a", "aac", "-b:a", "192k"]);
         command.args(["-f", "segment", "-segment_format", "mpegts", "-segment_time", &SEGMENT_SECONDS.to_string()]);
+        // Onto the disk at once, so a save can take the part that is still being written.
+        command.args(["-segment_format_options", "flush_packets=1"]);
         command.args(["-segment_list", "list.csv", "-segment_list_type", "csv", "part%06d.ts"]);
         command.stdin(Stdio::piped()).stderr(Stdio::piped()).stdout(Stdio::null());
 
@@ -148,7 +157,7 @@ impl Recorder {
             .collect();
         for ((track, queue), target) in tracks.iter().zip(&queues).zip(&targets) {
             let (source, target, queue, stop) = (track.source.clone(), target.clone(), queue.clone(), stop.clone());
-            if matches!(video, Video::Screen) {
+            if !is_test_pattern(video) {
                 thread::spawn(move || audio::capture(source, target, queue, stop));
             }
         }
@@ -184,6 +193,8 @@ impl Recorder {
             tracks,
             dials,
             errors,
+            video,
+            single,
         })
     }
 
@@ -238,11 +249,15 @@ impl Recorder {
         let work = self.dir.join(format!("save-{}", NUMBER.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&work)?;
         let parts = finished(&self.dir);
-        let wanted = (config.clip_seconds.div_ceil(SEGMENT_SECONDS) as usize).saturating_sub(1);
+        let wanted = config.clip_seconds.div_ceil(SEGMENT_SECONDS) as usize;
         let first = from.unwrap_or_else(|| self.current_part().saturating_sub(wanted));
         // The tracks of this run, not of the settings, which may have changed since it started.
-        let tracks = self.tracks.clone();
-        let lead = if tracks.is_empty() { 0 } else { config.audio_lead_ms };
+        let mut tracks = self.tracks.clone();
+        if self.single {
+            mixed_down(&mut tracks);
+        }
+        let window = if matches!(self.video, Video::Window { .. }) { WINDOW_LEAD_MS } else { 0 };
+        let lead = if tracks.is_empty() { 0 } else { config.audio_lead_ms + window };
         // Part n begins about n times the segment length after the recorder started.
         let begin = (first * SEGMENT_SECONDS as usize) as f64 + lead as f64 / 1000.0;
         let marks = self.bookmarks.lock().unwrap();
@@ -307,7 +322,24 @@ impl Saver {
         }
     }
 
+    /// Takes what is still on its way to the disk. A moment more has to arrive first, because the
+    /// sound lags behind.
+    fn grab(&mut self) {
+        thread::sleep(Duration::from_millis(self.lead as u64 + 600));
+        let done = finished(&self.dir);
+        let first = self.first;
+        for name in done.iter().filter(|n| part_number(n) >= first) {
+            self.hold(name);
+        }
+        // The part still being written holds "right now". It keeps growing, so it is copied.
+        let open = format!("part{:06}.ts", done.last().map_or(self.first, |n| part_number(n) + 1));
+        if std::fs::copy(self.dir.join(&open), self.work.join(&open)).is_ok_and(|bytes| bytes > 0) {
+            self.parts.push(open);
+        }
+    }
+
     pub fn save(mut self, out: &Path) -> Result<(), String> {
+        self.grab();
         match crate::media::write_through(out, |temp| self.write(temp)) {
             Ok(()) => {
                 let _ = std::fs::remove_dir_all(&self.work);
@@ -324,18 +356,6 @@ impl Saver {
     }
 
     fn write(&mut self, out: &Path) -> Result<(), String> {
-        // Wait for the part holding "right now" to be completed.
-        let newest = finished(&self.dir).pop();
-        let asked = Instant::now();
-        while finished(&self.dir).last() == newest.as_ref()
-            && asked.elapsed() < Duration::from_secs(SEGMENT_SECONDS as u64 + 2)
-        {
-            thread::sleep(Duration::from_millis(100));
-        }
-        let after = newest.as_deref().map_or(self.first, |n| part_number(n) + 1);
-        for name in finished(&self.dir).iter().filter(|n| part_number(n) >= after) {
-            self.hold(name);
-        }
         if self.parts.is_empty() {
             return Err("Der Puffer ist noch leer.".into());
         }
@@ -347,22 +367,18 @@ impl Saver {
         let mut command = ffmpeg();
         let list = self.work.join("clip.txt");
         command.args(["-f", "concat", "-safe", "0", "-i"]).arg(&list);
-        let mut maps = vec!["-map", "0"];
-        let mut filters = "aac_adtstoasc";
         // Screen capture starts later than sound. Shifting it here, on the finished parts, leaves
-        // the recording itself untouched; trimming while recording made the picture stutter.
+        // the recording itself untouched; trimming while recording made the picture stutter. One
+        // pass over the parts: reading them a second time for the sound took as long again.
+        let mut filters = String::from("aac_adtstoasc");
         if self.lead > 0 {
-            command.args(["-itsoffset", &format!("-{:.3}", self.lead as f64 / 1000.0)]);
-            command.args(["-f", "concat", "-safe", "0", "-i"]).arg(&list);
-            maps = vec!["-map", "0:v", "-map", "1:a", "-shortest"];
-            filters = "noise=drop=lt(pts\\,0),aac_adtstoasc";
+            let lead = self.lead as f64 / 1000.0;
+            filters = format!("setts=ts=TS-{lead:.3}/TB,noise=drop=lt(pts\\,0),{filters}");
         }
         if !self.marks.is_empty() {
             let chapters = self.work.join("chapters.txt");
             std::fs::write(&chapters, chapter_file(&self.marks)).map_err(|e| e.to_string())?;
-            // The next input number: one or two concat lists come before it.
-            let index = if self.lead > 0 { "2" } else { "1" };
-            command.args(["-f", "ffmetadata", "-i"]).arg(chapters).args(["-map_chapters", index]);
+            command.args(["-f", "ffmetadata", "-i"]).arg(chapters).args(["-map_chapters", "1"]);
         }
         // Track names are lost in the segments, so they are written onto the finished file.
         for (i, track) in self.tracks.iter().enumerate() {
@@ -370,7 +386,11 @@ impl Saver {
                 command.arg(format!("-metadata:s:a:{i}")).arg(format!("{key}={}", track.name));
             }
         }
-        command.args(maps).args(["-c", "copy", "-bsf:a", filters]);
+        command.args(["-map", "0", "-c", "copy", "-bsf:a", &filters]);
+        if self.lead > 0 {
+            // The sound ends that much earlier; the picture must not run on without it.
+            command.arg("-shortest");
+        }
         command.args(["-movflags", "+faststart", "-y"]).arg(out);
         run(command)
     }
@@ -402,7 +422,10 @@ pub fn rescue(dir: &Path, first: usize, config: &Config, out: &Path) -> Result<(
     if parts.is_empty() {
         return Err("no parts".into());
     }
-    let tracks = config.active_tracks();
+    let mut tracks = config.recorded_tracks();
+    if config.single_track && tracks.len() > 1 {
+        mixed_down(&mut tracks);
+    }
     let lead = if tracks.is_empty() { 0 } else { config.audio_lead_ms };
     let mut saver =
         Saver { dir: dir.to_path_buf(), work: dir.to_path_buf(), tracks, lead, marks: Vec::new(), parts, first };
@@ -460,14 +483,71 @@ pub fn run(mut command: Command) -> Result<(), String> {
     if result.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&result.stderr).trim().to_string()) }
 }
 
-/// One frame of a monitor as a picture file.
-pub fn screenshot(monitor: u32, out: &Path) -> Result<(), String> {
+/// One track that stands for all of them.
+fn mixed_down(tracks: &mut Vec<Track>) {
+    tracks.truncate(1);
+    tracks.iter_mut().for_each(|track| track.name = t("Alles").to_string());
+}
+
+fn is_test_pattern(video: Video) -> bool {
+    match video {
+        #[cfg(test)]
+        Video::TestPattern => true,
+        _ => false,
+    }
+}
+
+/// The picture's source and what its frames need before the encoder takes them.
+fn picture_source(video: Video, config: &Config, encoder: &str) -> String {
+    let (fps, limit) = (config.fps, config.max_height);
+    let window_capture = |target: String, size| {
+        let (width, height) = output_size(size, limit);
+        format!(
+            "gfxcapture={target}:max_framerate={fps}:width={width}:height={height}:resize_mode=scale_aspect{}",
+            picture_filter(encoder)
+        )
+    };
+    match video {
+        // Only Windows' window capture can scale on the graphics card, so it also takes over a
+        // screen that has to come out smaller.
+        Video::Screen => match win::monitor(config.monitor).filter(|m| limit > 0 && m.1.1 > limit) {
+            Some((handle, size)) => window_capture(format!("hmonitor={handle}"), size),
+            None => format!("ddagrab=output_idx={}:framerate={fps}{}", config.monitor, picture_filter(encoder)),
+        },
+        Video::Window { handle, size } => window_capture(format!("hwnd={handle}"), size),
+        #[cfg(test)]
+        Video::TestPattern => format!("testsrc2=size=1280x720:rate={fps},realtime"),
+    }
+}
+
+/// Never enlarged, and both sides even as the encoders require.
+fn output_size((width, height): (u32, u32), max_height: u32) -> (u32, u32) {
+    let lines = if max_height > 0 { height.min(max_height) } else { height };
+    let across = u64::from(width) * u64::from(lines) / u64::from(height.max(1));
+    ((across as u32) & !1, lines & !1)
+}
+
+/// NVIDIA and AMD take the frame straight from the graphics card; the others get it through memory.
+fn picture_filter(encoder: &str) -> &'static str {
+    match encoder {
+        "libx264" => ",hwdownload,format=bgra,format=yuv420p",
+        "h264_qsv" => ",hwdownload,format=bgra,format=nv12",
+        _ => "",
+    }
+}
+
+/// One frame of a game window or a monitor as a picture file.
+pub fn screenshot(video: Video, monitor: u32, out: &Path) -> Result<(), String> {
     if let Some(folder) = out.parent() {
         std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     }
+    let source = match video {
+        Video::Window { handle, .. } => format!("gfxcapture=hwnd={handle}:capture_cursor=1"),
+        _ => format!("ddagrab=output_idx={monitor}"),
+    };
     let mut command = ffmpeg();
-    let grab = format!("ddagrab=output_idx={monitor},hwdownload,format=bgra");
-    command.args(["-filter_complex", &grab, "-frames:v", "1", "-y"]).arg(out);
+    command.args(["-filter_complex", &format!("{source},hwdownload,format=bgra")]);
+    command.args(["-frames:v", "1", "-y"]).arg(out);
     run(command)
 }
 
@@ -478,6 +558,58 @@ mod tests {
 
     /// Runs the real pipe, filter and save path with a test picture and one tone per track.
     /// Track 4 stays silent, like an app that is not running.
+    #[test]
+    fn frames_come_out_even_and_never_larger() {
+        assert_eq!(output_size((2560, 1440), 0), (2560, 1440));
+        assert_eq!(output_size((2560, 1440), 720), (1280, 720));
+        assert_eq!(output_size((1280, 720), 1080), (1280, 720));
+        assert_eq!(output_size((1367, 769), 0), (1366, 768));
+        assert_eq!(picture_filter("h264_nvenc"), "");
+        assert_eq!(picture_filter("libx264"), ",hwdownload,format=bgra,format=yuv420p");
+    }
+
+    #[test]
+    fn a_single_track_holds_every_source() {
+        let base = std::env::temp_dir().join("clipcinder-single");
+        let config = Config {
+            tracks: vec![Track::new("Spiel", Source::Game), Track::new("Mikrofon", Source::Microphone(None))],
+            single_track: true,
+            clip_seconds: 10,
+            bitrate_mbit: 8,
+            ..Config::default()
+        };
+        let recorder = Recorder::start(&config, "libx264", Video::TestPattern, &base.join("buffer")).unwrap();
+        let start = Instant::now();
+        let mut sent = 0usize;
+        while start.elapsed() < Duration::from_secs(6) {
+            let due = (start.elapsed().as_secs_f64() * 48_000.0) as usize + 2400;
+            for (i, hz) in [300.0, 1100.0].iter().enumerate() {
+                let samples = (sent..due).flat_map(|n| {
+                    let value = ((n as f64 * hz * std::f64::consts::TAU / 48_000.0).sin() * 8_000.0) as i16;
+                    [value, value]
+                });
+                recorder.queue(i).lock().unwrap().push(samples);
+            }
+            sent = due;
+            thread::sleep(Duration::from_millis(20));
+        }
+        let clip = base.join("clip.mp4");
+        recorder.saver(&config, None).unwrap().save(&clip).unwrap_or_else(|e| panic!("{e}\n{}", recorder.last_error()));
+        assert_eq!(crate::media::info(&clip).unwrap().tracks.len(), 1);
+        // Both tones at once reach well above what either has alone.
+        let pcm = ffmpeg()
+            .args(["-ss", "2", "-t", "1", "-i"])
+            .arg(&clip)
+            .args(["-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"])
+            .output()
+            .unwrap()
+            .stdout;
+        let loudest = pcm.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max();
+        assert!(loudest.unwrap() > 12_000, "{loudest:?}");
+        drop(recorder);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[test]
     fn five_named_tracks_stay_separate() {
         let base = std::env::temp_dir().join("clipcinder-test");
@@ -516,13 +648,29 @@ mod tests {
                 .unwrap()
                 .stdout;
             let samples: Vec<i16> = pcm.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-            let crossings = samples.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count() as f64;
-            let measured = crossings / 2.0 / (samples.len() as f64 / 48_000.0);
+            // How much of one tone the second holds, in 10 ms steps: under load the test feeds
+            // the tracks late, and the gaps would shift the phase over a longer stretch.
+            let strength = |tone: f64| -> f64 {
+                let step = tone * std::f64::consts::TAU / 48_000.0;
+                let of = |block: &[i16]| {
+                    let (mut x, mut y) = (0.0, 0.0);
+                    for (n, &value) in block.iter().enumerate() {
+                        x += f64::from(value) * (n as f64 * step).cos();
+                        y += f64::from(value) * (n as f64 * step).sin();
+                    }
+                    f64::hypot(x, y)
+                };
+                samples.chunks(480).map(of).sum::<f64>()
+            };
             let loud = samples.iter().any(|s| s.unsigned_abs() > 1000);
             if *hz == 0.0 {
                 assert!(!loud, "track {i} must be silent");
             } else {
-                assert!(loud && (measured - hz).abs() < hz * 0.05, "track {i}: {measured} Hz instead of {hz}");
+                assert!(loud, "track {i} is silent");
+                for other in tones.iter().filter(|other| **other > 0.0 && *other != hz) {
+                    let (own, foreign) = (strength(*hz), strength(*other));
+                    assert!(own > 5.0 * foreign, "track {i}: {other} Hz bleeds into {hz} Hz ({foreign} of {own})");
+                }
             }
         }
         println!("clip: {}", clip.display());
@@ -719,7 +867,7 @@ mod ring {
         assert_eq!(music_pid, music.id());
         recorder.targets[0].store(game.id(), Ordering::Relaxed);
         recorder.targets[1].store(music_pid, Ordering::Relaxed);
-        screenshot(0, &base.join("shot.png")).unwrap();
+        screenshot(Video::Screen, 0, &base.join("shot.png")).unwrap();
         thread::sleep(Duration::from_secs(9));
         let clip = base.join("clip.mp4");
         recorder.saver(&config, None).unwrap().save(&clip).unwrap();

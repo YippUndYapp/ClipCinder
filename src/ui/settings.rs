@@ -13,7 +13,7 @@ use eframe::egui::{self, Color32};
 
 use super::{Section, theme, widgets};
 use crate::audio::{self, SharedQueue};
-use crate::config::{ClipKey, Config, MAX_TRACKS, Source, Track};
+use crate::config::{ClipKey, Config, HEIGHTS, MAX_TRACKS, Source, Track};
 use crate::engine::State;
 use crate::sounds::{self, Tone};
 use crate::update::{self, Phase, Updater};
@@ -63,6 +63,8 @@ pub struct Settings {
     copied: Option<(&'static str, std::time::Instant)>,
     /// The dialog for a backup to read in, while it is open.
     importing: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    /// The same for a new clip folder.
+    choosing_folder: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     choices: Choices,
     autostart: bool,
     /// When the music player was last looked for, and what to say about it.
@@ -81,7 +83,6 @@ const KINDS: [(&str, Source); 5] = [
 /// How often the page checks which music player is there.
 const MUSIC_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 
-const LENGTHS: [u32; 8] = [15, 30, 45, 60, 120, 180, 300, 600];
 
 /// Name, frames per second, Mbit.
 const PRESETS: [(&str, u32, u32); 3] = [("Niedrig", 30, 10), ("Standard", 60, 30), ("Hoch", 60, 50)];
@@ -89,6 +90,7 @@ const PRESETS: [(&str, u32, u32); 3] = [("Niedrig", 30, 10), ("Standard", 60, 30
 pub fn length(seconds: u32) -> String {
     match seconds {
         s if s >= 120 && s % 60 == 0 => tf("{0} Min.", &[&(s / 60)]),
+        s if s >= 60 => format!("{}:{:02}", s / 60, s % 60),
         s => format!("{s} s"),
     }
 }
@@ -103,7 +105,7 @@ fn source_icon(source: &Source) -> &'static str {
         Source::Game => theme::icon::GAME,
         Source::Microphone(_) => theme::icon::MICROPHONE,
         Source::Music => theme::icon::MUSIC,
-        Source::Desktop(_) => theme::icon::SPEAKER,
+        Source::Desktop(_) | Source::Everything => theme::icon::SPEAKER,
         Source::App(_) => theme::icon::APP,
     }
 }
@@ -142,10 +144,17 @@ fn device_picker(
 }
 
 fn length_picker(ui: &mut egui::Ui, salt: usize, seconds: &mut u32) {
-    egui::ComboBox::from_id_salt(("length", salt)).selected_text(length(*seconds)).width(80.0).show_ui(ui, |ui| {
-        for option in LENGTHS {
-            ui.selectable_value(seconds, option, length(option));
-        }
+    ui.push_id(("length", salt), |ui| {
+        ui.horizontal(|ui| {
+            // The row runs from the right, so the number comes first to end up behind the slider.
+            widgets::value(ui, length(*seconds));
+            // Steps of five seconds are as fine as the two second parts can cut.
+            let before = *seconds;
+            if widgets::slider(ui, seconds, 10..=600, 200.0).changed() {
+                // Snap onwards, or an arrow key's single step would snap straight back.
+                *seconds = if *seconds > before { seconds.div_ceil(5) * 5 } else { *seconds / 5 * 5 };
+            }
+        });
     });
 }
 
@@ -185,6 +194,7 @@ impl Settings {
         Self {
             copied: None,
             importing: None,
+            choosing_folder: None,
             choices: Choices::default(),
             autostart: win::autostart_enabled(),
             music: None,
@@ -299,7 +309,10 @@ impl Settings {
             ui,
             theme::icon::SOUND,
             t("Ton"),
-            t("Jede Spur wird eine eigene Tonspur im Video. Windows bleibt unverändert."),
+            match draft.single_track {
+                true => t("Alles, was du hörst, und dein Mikrofon landen zusammen auf einer Spur."),
+                false => t("Jede Spur wird eine eigene Tonspur im Video. Windows bleibt unverändert."),
+            },
         );
         if !state.meters.is_empty() || self.mic_test.is_some() {
             ui.ctx().request_repaint_after(METER_FRAME);
@@ -358,6 +371,11 @@ impl Settings {
                 }
             });
             ui.label(theme::muted(t("Lautstärke wirkt sofort. Spur an oder aus startet den Puffer neu.")).size(12.0));
+            theme::divider(ui);
+            let hint = t("Alles, was du hörst, und dein Mikrofon landen zusammen auf einer Spur.");
+            widgets::setting(ui, t("Alles in einer Tonspur"), hint, |ui| {
+                widgets::switch(ui, &mut draft.single_track, t("Alles in einer Tonspur"));
+            });
             let has = |wanted: fn(&Source) -> bool| draft.tracks.iter().any(|t| t.enabled && wanted(&t.source));
             if has(|s| matches!(s, Source::Desktop(_)))
                 && has(|s| !matches!(s, Source::Desktop(_) | Source::Microphone(_)))
@@ -452,6 +470,8 @@ impl Settings {
                 ui.label(theme::muted(t("wird erkannt")).size(12.0));
             }
             Source::Music => self.music_picker(ui, index, picked),
+            // Never in the list: it only exists while recording into one track.
+            Source::Everything => {}
         }
     }
 
@@ -509,6 +529,26 @@ impl Settings {
                     draft.clips_dir = folder.into();
                 }
             });
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                let pick = theme::button(theme::icon::OPEN, t("Ordner wählen …"));
+                if ui.add_enabled(self.choosing_folder.is_none(), pick).clicked() {
+                    let (send, answer) = std::sync::mpsc::channel();
+                    let (ctx, start) = (ui.ctx().clone(), draft.clips_dir.clone());
+                    std::thread::spawn(move || {
+                        let _ = send.send(win::pick_folder(&start));
+                        ctx.request_repaint();
+                    });
+                    self.choosing_folder = Some(answer);
+                }
+            });
+            if let Some(answer) = &self.choosing_folder
+                && let Ok(folder) = answer.try_recv()
+            {
+                self.choosing_folder = None;
+                if let Some(folder) = folder {
+                    draft.clips_dir = folder;
+                }
+            }
             widgets::setting(ui, t("Speicherlimit"), t("Aus: Es wird nichts von selbst gelöscht."), |ui| {
                 let limit = draft.storage_limit_gb;
                 widgets::value(ui, if limit == 0 { t("aus").into() } else { format!("{limit} GB") });
@@ -586,7 +626,7 @@ impl Settings {
         });
         theme::section(ui, t("Spielebibliothek"), |ui| {
             let title = t("Bilder aus dem Internet laden");
-            let hint = t("Sendet den Spielnamen an Steam und Wikipedia, wenn auf dem PC kein Bild liegt.");
+            let hint = t("Sendet den Spielnamen an Steam und Wikipedia, um Bilder und Beschreibungen zu holen.");
             widgets::setting(ui, title, hint, |ui| {
                 widgets::switch(ui, &mut draft.online_art, title);
             });
@@ -855,6 +895,18 @@ fn quality(ui: &mut egui::Ui, draft: &mut Config) {
                         ui.selectable_value(&mut draft.monitor, number, format!("{} {}", t("Monitor"), number + 1));
                     }
                 });
+        });
+        let hint = t("Größer als der Monitor wird es nicht. Screenshots bleiben in voller Größe.");
+        widgets::setting(ui, t("Auflösung"), hint, |ui| {
+            let name = |height| match height {
+                0 => t("Wie der Monitor").to_string(),
+                lines => format!("{lines}p"),
+            };
+            egui::ComboBox::from_id_salt("height").selected_text(name(draft.max_height)).show_ui(ui, |ui| {
+                for height in std::iter::once(0).chain(HEIGHTS) {
+                    ui.selectable_value(&mut draft.max_height, height, name(height));
+                }
+            });
         });
         widgets::setting(ui, t("Ton-Ausgleich"), t("Kommt der Ton nach dem Bild, erhöhen, sonst verringern."), |ui| {
             widgets::value(ui, format!("{} ms", draft.audio_lead_ms));

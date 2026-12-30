@@ -32,6 +32,8 @@ pub mod icon {
     pub const SETTINGS: &str = "\u{E713}";
     pub const PLAY: &str = "\u{E768}";
     pub const PAUSE: &str = "\u{E769}";
+    pub const FRAME_BACK: &str = "\u{E892}";
+    pub const FRAME_NEXT: &str = "\u{E893}";
     pub const STOP: &str = "\u{E71A}";
     pub const CAMERA: &str = "\u{E722}";
     pub const STAR: &str = "\u{E734}";

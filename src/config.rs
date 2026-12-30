@@ -24,6 +24,8 @@ pub enum Source {
     Game,
     /// Whichever music player is running, so it can be muted on its own later.
     Music,
+    /// Every sound the PC plays except ClipCinder's own. Only for the single shared track.
+    Everything,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -223,6 +225,10 @@ pub struct Config {
     pub audio_lead_ms: u32,
     pub bitrate_mbit: u32,
     pub monitor: u32,
+    /// Recordings are scaled down to this many lines; 0 keeps the monitor's own.
+    pub max_height: u32,
+    /// Everything that is recorded goes into one audio track.
+    pub single_track: bool,
     pub hotkey: String,
     pub clips_dir: PathBuf,
     pub buffer_only_in_game: bool,
@@ -265,6 +271,9 @@ pub fn own_names(from: &str, to: &str) -> bool {
     from.starts_with(OWN_MARK) && to.starts_with(OWN_MARK)
 }
 
+/// The recording sizes on offer besides the monitor's own.
+pub const HEIGHTS: [u32; 3] = [1440, 1080, 720];
+
 impl Default for Config {
     fn default() -> Self {
         let track = Track::new;
@@ -302,6 +311,8 @@ impl Default for Config {
             audio_lead_ms: 380,
             bitrate_mbit: 30,
             monitor: 0,
+            max_height: 0,
+            single_track: false,
             hotkey: "Alt+F10".into(),
             clips_dir: home().join("Videos").join("ClipCinder"),
             buffer_only_in_game: true,
@@ -327,7 +338,20 @@ impl Config {
         config.fps = config.fps.clamp(24, 240);
         config.audio_lead_ms = config.audio_lead_ms.min(1000);
         config.bitrate_mbit = config.bitrate_mbit.clamp(4, 150);
+        if !HEIGHTS.contains(&config.max_height) {
+            config.max_height = 0;
+        }
         config
+    }
+
+    /// The sources to capture. One shared track means everything the PC plays, plus the microphones.
+    pub fn recorded_tracks(&self) -> Vec<Track> {
+        let mut tracks = self.active_tracks();
+        if self.single_track && !tracks.is_empty() {
+            tracks.retain(|t| matches!(t.source, Source::Microphone(_)));
+            tracks.insert(0, Track::new(t("Alles"), Source::Everything));
+        }
+        tracks
     }
 
     /// Tracks that still carry a standard name follow the interface language.

@@ -36,6 +36,42 @@ struct Shared {
     volumes: Vec<AtomicU32>,
 }
 
+/// Peaks per waveform; more than the timeline is wide.
+const PEAKS: usize = 1200;
+/// Enough to see how loud something is, and quick to decode.
+const PEAK_RATE: usize = 8000;
+
+/// How loud each audio track is over the whole clip, 0.0 to 1.0.
+pub fn waveforms(path: &Path, tracks: usize, seconds: f64, stop: &AtomicBool) -> Vec<Vec<f32>> {
+    let mut peaks = vec![vec![0.0f32; PEAKS]; tracks];
+    if tracks == 0 || seconds <= 0.0 {
+        return peaks;
+    }
+    let filter = side_by_side(tracks);
+    let rate = PEAK_RATE.to_string();
+    let arguments = ["-vn", "-filter_complex", &filter, "-map", "[all]", "-ar", &rate, "-f", "s16le"];
+    let Ok((mut child, mut pipe)) = decoder(path, 0.0, &arguments) else { return peaks };
+    // Read in pieces, so a long recording does not have to fit into memory.
+    let per_peak = ((seconds * PEAK_RATE as f64 / PEAKS as f64).ceil() as usize).max(1);
+    let mut frame = vec![0; tracks * 4];
+    let mut reader = std::io::BufReader::new(&mut pipe);
+    let mut number = 0;
+    while !stop.load(Ordering::Relaxed) && reader.read_exact(&mut frame).is_ok() {
+        let at = (number / per_peak).min(PEAKS - 1);
+        for (track, pair) in frame.as_chunks::<4>().0.iter().enumerate() {
+            let left = i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs();
+            let right = i16::from_le_bytes([pair[2], pair[3]]).unsigned_abs();
+            let peak = f32::from(left.max(right)) / f32::from(i16::MAX);
+            peaks[track][at] = peaks[track][at].max(peak.min(1.0));
+        }
+        number += 1;
+    }
+    // Stopped or done: either way the file has to be free again.
+    let _ = child.kill();
+    let _ = child.wait();
+    peaks
+}
+
 /// Adds interleaved stereo pairs (one per track) into one stereo stream.
 fn mix(input: &[i16], volumes: &[f32], out: &mut Vec<u8>) {
     out.clear();
@@ -292,6 +328,24 @@ mod tests {
                 assert!((measured - *hz as f64).abs() < 10.0, "track {track}: {measured} Hz instead of {hz}");
             }
         }
+    }
+
+    #[test]
+    fn waveforms_follow_each_track() {
+        let clip = std::env::temp_dir().join("clipcinder-waves.mp4");
+        let mut make = ffmpeg();
+        // Loud in the first half only, and silent throughout.
+        make.args(["-f", "lavfi", "-i", "sine=duration=2,volume=4", "-f", "lavfi", "-i", "anullsrc=r=48000"]);
+        make.args(["-f", "lavfi", "-i", "anullsrc=r=48000:d=2"]);
+        make.args(["-filter_complex", "[0][2]concat=n=2:v=0:a=1[a]", "-map", "[a]", "-map", "1", "-t", "4"]);
+        make.args(["-c:a", "aac", "-y"]).arg(&clip);
+        run(make).unwrap();
+        let waves = waveforms(&clip, 2, 4.0, &AtomicBool::new(false));
+        let _ = std::fs::remove_file(clip);
+        let loudest = |from: usize, to: usize, track: usize| waves[track][from..to].iter().copied().fold(0.0, f32::max);
+        assert!(loudest(0, 500, 0) > 0.3, "{}", loudest(0, 500, 0));
+        assert!(loudest(700, 1100, 0) < 0.05);
+        assert!(loudest(0, 1200, 1) < 0.01);
     }
 
     /// Muted playback: the clock advances in real time, pictures arrive and nothing is left over.

@@ -161,12 +161,24 @@ fn rescue(shared: &Shared) -> bool {
     true
 }
 
+/// The games that may be recorded and name a clip. A program added by hand only counts while no
+/// recognised game shows a window, so a chat program left open cannot take a game's place.
+/// `running` has the recognised games first.
+fn playing(running: &[Game], on_screen: impl Fn(&[Game]) -> bool) -> &[Game] {
+    let recognised = running.partition_point(|g| !g.name.starts_with(games::OWN_MARK));
+    let games = &running[..recognised];
+    let alone = recognised < running.len() && !games.is_empty() && on_screen(games);
+    if alone { games } else { running }
+}
+
 /// Whether the running recorder has to be restarted to honour `new`.
 fn needs_restart(old: &Config, new: &Config) -> bool {
     old.fps != new.fps
         || old.bitrate_mbit != new.bitrate_mbit
         || old.monitor != new.monitor
-        || old.active_tracks().iter().map(|t| &t.source).ne(new.active_tracks().iter().map(|t| &t.source))
+        || old.max_height != new.max_height
+        || old.single_track != new.single_track
+        || old.recorded_tracks().iter().map(|t| &t.source).ne(new.recorded_tracks().iter().map(|t| &t.source))
 }
 
 /// A new file in the game's folder.
@@ -207,6 +219,10 @@ struct Engine {
     /// Playtime that is not on disk yet.
     unsaved: bool,
     recorder: Option<Recorder>,
+    /// What there was to record at the last tick; a window has to last before it is taken.
+    seen: Option<Video>,
+    /// The game behind the running recorder's window.
+    recorded: Option<String>,
     encoder: Option<&'static str>,
     /// Part the running recording started with.
     recording_from: Option<usize>,
@@ -235,6 +251,8 @@ impl Engine {
             front: 0,
             unsaved: false,
             recorder: None,
+            seen: None,
+            recorded: None,
             encoder: None,
             recording_from: None,
             retry_at: now,
@@ -259,6 +277,11 @@ impl Engine {
         self.shared.lock().unwrap().running.first().map_or("Desktop".into(), |g| g.name.clone())
     }
 
+    /// The game whose window was recorded, which need not be the first one running.
+    fn clip_name(&self) -> String {
+        self.recorded.clone().unwrap_or_else(|| self.game_name())
+    }
+
     fn tick(&mut self) {
         let config = self.config();
         // Listing every process is the one costly thing done all day. A game takes the front when it
@@ -268,6 +291,8 @@ impl Engine {
             self.front = front;
             self.processes = win::processes();
             self.running = self.detector.running(&self.processes, &config);
+            // Recognised games first: see `playing`.
+            self.running.sort_by_key(|g| g.name.starts_with(games::OWN_MARK));
             self.scanned = Some(Instant::now());
         }
         let running = self.running.clone();
@@ -302,7 +327,7 @@ impl Engine {
         self.follow_session(&config, !running.is_empty());
         if let Some(recorder) = &self.recorder {
             recorder.prune(&config, self.recording_from);
-            let playing = if recorder.tracks.iter().any(|t| t.source == Source::Music) {
+            let audible = if recorder.tracks.iter().any(|t| t.source == Source::Music) {
                 audio::playing_pids()
             } else {
                 Vec::new()
@@ -310,8 +335,13 @@ impl Engine {
             for (track, target) in recorder.tracks.iter().zip(&recorder.targets) {
                 let pid = match &track.source {
                     Source::App(exe) => games::root_pid(&self.processes, exe),
-                    Source::Game => running.first().map(|g| g.pid),
-                    Source::Music => games::music_pid(&self.processes, &config.music_apps, &playing),
+                    // The game whose window is recorded, else the first that counts.
+                    Source::Game => {
+                        let playing = self.playing();
+                        let shown = playing.iter().find(|g| Some(&g.name) == self.recorded.as_ref());
+                        shown.or(playing.first()).map(|g| g.pid)
+                    }
+                    Source::Music => games::music_pid(&self.processes, &config.music_apps, &audible),
                     _ => None,
                 };
                 target.store(pid.unwrap_or(0), Ordering::Relaxed);
@@ -325,7 +355,61 @@ impl Engine {
         state.meters = meters;
     }
 
+    /// The game's window while one runs, else the screen. `None`: a game without a window on screen,
+    /// and then nothing else may be recorded in its place.
+    fn target(&self) -> Option<Video> {
+        if self.running.is_empty() {
+            return Some(Video::Screen);
+        }
+        let current = self.recorder.as_ref().and_then(|r| match r.video {
+            Video::Window { handle, .. } => Some(handle),
+            _ => None,
+        });
+        // A minimised game keeps its recorder; switching to some other window would wipe the buffer.
+        if current.is_some_and(win::minimized) {
+            return None;
+        }
+        let games = self.playing();
+        let own: Vec<u32> = games.iter().map(|g| g.pid).collect();
+        let window = win::game_window(&own, current)
+            .or_else(|| win::game_window(&self.processes_of(games), current));
+        window.map(|(handle, size)| Video::Window { handle, size })
+    }
+
+    /// The process ids of these games, and of further processes of the same programs: some games
+    /// draw from a second one.
+    fn processes_of(&self, games: &[Game]) -> Vec<u32> {
+        let own: Vec<u32> = games.iter().map(|g| g.pid).collect();
+        let names: Vec<&str> =
+            self.processes.iter().filter(|p| own.contains(&p.pid)).map(|p| p.exe.as_str()).collect();
+        self.processes.iter().filter(|p| names.contains(&p.exe.as_str())).map(|p| p.pid).collect()
+    }
+
+    fn playing(&self) -> &[Game] {
+        playing(&self.running, |games| win::has_window(&self.processes_of(games)))
+    }
+
+    fn game_of(&self, window: usize) -> Option<String> {
+        let pid = win::window_pid(window);
+        let exe = |pid| self.processes.iter().find(|p| p.pid == pid).map(|p| p.exe.as_str());
+        let playing = self.playing();
+        let same = playing.iter().find(|g| g.pid == pid);
+        same.or_else(|| playing.iter().find(|g| exe(g.pid) == exe(pid))).map(|g| g.name.clone())
+    }
+
     fn run_buffer(&mut self, config: &Config, in_game: bool) {
+        // A window that closed ends its recorder; that is a game being quit, not an error.
+        let closed = self.recorder.as_ref().is_some_and(|r| match r.video {
+            Video::Window { handle, .. } => !win::window_exists(handle),
+            _ => false,
+        });
+        if closed {
+            self.finish_recording();
+            self.session = false;
+            self.recorder = None;
+        }
+        let target = self.target();
+        let steady = target == std::mem::replace(&mut self.seen, target);
         if self.recorder.as_mut().is_some_and(|r| !r.is_alive()) {
             let error = self.recorder.as_ref().map(|r| r.last_error()).unwrap_or_default();
             // Whatever was recorded until the crash is still worth keeping.
@@ -349,19 +433,29 @@ impl Engine {
             self.recorder = None;
         }
         let wanted = in_game || !config.buffer_only_in_game || self.recording_from.is_some();
-        if !wanted {
+        // Another window, another size, or game and desktop trading places.
+        let moved = steady && target.is_some() && self.recorder.as_ref().is_some_and(|r| Some(r.video) != target);
+        if !wanted || (moved && self.recording_from.is_none()) {
             self.recorder = None;
-        } else if self.recorder.is_none() && Instant::now() >= self.retry_at {
+        }
+        if wanted && (steady || target == Some(Video::Screen)) && Instant::now() >= self.retry_at {
             self.start_recorder(config);
         }
     }
 
     fn start_recorder(&mut self, config: &Config) {
+        let Some(video) = self.target().filter(|_| self.recorder.is_none()) else { return };
         // Only a hardware encoder is remembered: a failed look (screen locked) is repeated next time.
         self.encoder = self.encoder.or_else(recorder::screen_encoder);
         let encoder = self.encoder.unwrap_or("libx264");
-        match Recorder::start(config, encoder, Video::Screen, &buffer_dir()) {
-            Ok(recorder) => self.recorder = Some(recorder),
+        match Recorder::start(config, encoder, video, &buffer_dir()) {
+            Ok(recorder) => {
+                self.recorded = match video {
+                    Video::Window { handle, .. } => self.game_of(handle),
+                    _ => None,
+                };
+                self.recorder = Some(recorder);
+            }
             Err(error) => {
                 log::error("ffmpeg did not start", &error);
                 self.message(tf("ffmpeg konnte nicht gestartet werden: {0}", &[&error]));
@@ -391,10 +485,15 @@ impl Engine {
     fn write(&self, saver: std::io::Result<Saver>, clip: bool) {
         let label = if clip { t("Clip") } else { t("Aufnahme") };
         let config = self.config();
-        let out = new_file(&config, &self.game_name(), "mp4");
+        let out = new_file(&config, &self.clip_name(), "mp4");
         let shared = self.shared.clone();
         let writing = self.writing.clone();
         writing.fetch_add(1, Ordering::SeqCst);
+        // Heard and seen right at the key press; only a failure speaks up later.
+        if clip && saver.is_ok() {
+            sounds::play(&config, Tone::Clip);
+            self.message(t("Clip wird gespeichert …"));
+        }
         thread::spawn(move || {
             let result = saver.map_err(|e| e.to_string()).and_then(|s| s.save(&out));
             if result.is_ok() && config.storage_limit_gb > 0 {
@@ -404,13 +503,8 @@ impl Engine {
                 }
             }
             writing.fetch_sub(1, Ordering::SeqCst);
-            // A recording has already sounded when it was stopped.
-            match &result {
-                Err(_) => sounds::play(&config, Tone::Error),
-                Ok(()) if clip => sounds::play(&config, Tone::Clip),
-                Ok(()) => {}
-            }
             if let Err(error) = &result {
+                sounds::play(&config, Tone::Error);
                 log::error("video not saved", error);
             }
             let mut state = shared.lock().unwrap();
@@ -485,10 +579,15 @@ impl Engine {
 
     fn screenshot(&self) {
         let config = self.config();
+        let Some(video) = self.target() else {
+            self.tone(Tone::Error);
+            self.shared.lock().unwrap().count(Kind::Screenshot, false);
+            return self.message(t("Das Spielfenster ist gerade nicht zu sehen."));
+        };
         let out = new_file(&config, &self.game_name(), "png");
         let shared = self.shared.clone();
         thread::spawn(move || {
-            let result = recorder::screenshot(config.monitor, &out);
+            let result = recorder::screenshot(video, config.monitor, &out);
             if let Err(error) = &result {
                 log::error("screenshot", error);
             }
@@ -550,7 +649,7 @@ impl Engine {
         {
             // On quit there is no time for a thread: write the recording before leaving.
             let config = self.config();
-            let out = new_file(&config, &self.game_name(), "mp4");
+            let out = new_file(&config, &self.clip_name(), "mp4");
             let saved = recorder.saver(&config, Some(from)).map_err(|e| e.to_string()).and_then(|s| s.save(&out));
             match saved {
                 Ok(()) => drop(std::fs::remove_file(marker())),
@@ -580,6 +679,17 @@ mod tests {
     }
     use crate::media;
 
+    #[test]
+    fn a_program_added_by_hand_never_takes_a_games_place() {
+        let game = |name: &str| Game { name: name.into(), path: String::new(), pid: 0 };
+        let both = [game("World of Warcraft"), game("(+) Discord")];
+        assert!(playing(&both, |_| true) == &both[..1]);
+        // A recognised program without a window leaves the added one its turn.
+        assert!(playing(&both, |_| false) == &both[..]);
+        assert!(playing(&both[1..], |_| true) == &both[1..]);
+        assert!(playing(&[], |_| true).is_empty());
+    }
+
     /// What X and "Beenden" do: a running recording and a clip still being written must both survive.
     #[test]
     #[ignore = "records the screen; run alone"]
@@ -594,6 +704,7 @@ mod tests {
             clips_dir: base.join("clips"),
             clip_seconds: 10,
             bitrate_mbit: 8,
+            max_height: 720,
             sounds: false,
             ..Config::default()
         };
@@ -609,6 +720,14 @@ mod tests {
         assert_eq!(lengths.len(), 2, "{lengths:?}");
         assert!(lengths.iter().all(|s| *s > 3.0), "{lengths:?}");
         assert!(videos.iter().all(|c| c.path.parent() == Some(&config.clips_dir.join("Desktop"))));
+        for video in &videos {
+            let size = recorder::tool("ffprobe")
+                .args(["-v", "error", "-select_streams", "v", "-show_entries", "stream=height", "-of", "csv=p=0"])
+                .arg(&video.path)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), "720");
+        }
     }
 
     /// The real loop end to end, in a temporary profile so no running ClipCinder is touched.
@@ -624,9 +743,13 @@ mod tests {
         let ffplay = std::fs::canonicalize(String::from_utf8(found).unwrap().lines().next().unwrap().trim()).unwrap();
         let ffplay = ffplay.display().to_string().trim_start_matches(r"\\?\").to_string();
         let clips_dir = base.join("clips");
+        // A real game open on this PC would rightly take the added program's place.
+        let paths: std::collections::HashSet<String> =
+            win::processes().iter().filter_map(|p| win::process_path(p.pid)).collect();
         let config = Config {
             tracks: vec![config::Track::new("Spiel", Source::Game)],
             added_games: vec![ffplay.clone()],
+            ignored_games: paths.into_iter().filter(|p| games::recognised(p)).collect(),
             clips_dir: clips_dir.clone(),
             clip_seconds: 10,
             bitrate_mbit: 8,
@@ -651,10 +774,10 @@ mod tests {
 
         // A game starts, a clip is saved and settings change at the same moment.
         let mut game = std::process::Command::new(&ffplay)
-            .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-f", "lavfi", "anullsrc", "-t", "30"])
+            .args(["-autoexit", "-loglevel", "quiet", "-f", "lavfi", "testsrc2=size=640x360:rate=30", "-t", "30"])
             .spawn()
             .unwrap();
-        wait(12);
+        wait(20);
         commands.send(Command::SaveClip(None)).unwrap();
         commands.send(Command::Apply(Box::new(Config { fps: 30, ..config }))).unwrap();
         wait(8);
@@ -667,6 +790,16 @@ mod tests {
         println!("folders: {folders:?}");
         assert!(folders.contains(&clips_dir.join("Desktop")) && folders.contains(&clips_dir.join("(+) ffplay")));
         assert!(both.iter().all(|&s| s >= 7.0));
+        // The game's clip is as long as set.
+        assert!(both.iter().any(|&s| s >= 10.0), "{both:?}");
+        // The game's clip holds its window, not the screen around it.
+        let played = media::list(&clips_dir).into_iter().find(|c| c.path.parent().unwrap().ends_with("(+) ffplay"));
+        let size = recorder::tool("ffprobe")
+            .args(["-v", "error", "-select_streams", "v", "-show_entries", "stream=width,height", "-of", "csv=p=0"])
+            .arg(played.unwrap().path)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), "640,360");
         let playtime = shared.lock().unwrap().playtime.clone();
         assert!(playtime.games.values().any(|e| e.path.eq_ignore_ascii_case(&ffplay) && e.seconds >= 10));
     }

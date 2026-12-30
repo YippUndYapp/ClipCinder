@@ -176,12 +176,14 @@ pub struct Info {
     pub tracks: Vec<String>,
     /// Bookmark times in seconds.
     pub bookmarks: Vec<f64>,
+    /// Frames per second of the picture.
+    pub fps: f64,
 }
 
 pub fn info(path: &Path) -> Option<Info> {
     let output = tool("ffprobe")
         .args(["-v", "error", "-of", "json", "-show_entries"])
-        .arg("format=duration:stream=codec_type:stream_tags=handler_name,title:chapter=start_time")
+        .arg("format=duration:stream=codec_type,r_frame_rate:stream_tags=handler_name,title:chapter=start_time")
         .arg(path)
         .output()
         .ok()?;
@@ -204,7 +206,11 @@ pub fn info(path: &Path) -> Option<Info> {
     let chapters = json["chapters"].as_array().map(Vec::as_slice).unwrap_or_default();
     let bookmarks = chapters.iter().filter_map(|c| c["start_time"].as_str()?.parse().ok());
     let bookmarks = bookmarks.filter(|&start: &f64| start > 0.05).collect();
-    Some(Info { seconds, tracks, bookmarks })
+    let video = json["streams"].as_array()?.iter().find(|s| s["codec_type"] == "video");
+    let rate = video.and_then(|s| s["r_frame_rate"].as_str()?.split_once('/'));
+    let rate = rate.and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?));
+    let fps = rate.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(60.0);
+    Some(Info { seconds, tracks, bookmarks, fps })
 }
 
 #[derive(Clone, Copy, PartialEq)]

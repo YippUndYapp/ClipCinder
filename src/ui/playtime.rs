@@ -2,6 +2,7 @@
 
 use crate::i18n::{self, t, tf};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -121,7 +122,7 @@ pub struct PlaytimePage {
 }
 
 /// Fills `rect` with the middle of the picture, without stretching it.
-fn picture(ui: &egui::Ui, texture: &TextureHandle, rect: Rect, corner: impl Into<egui::CornerRadius>) {
+pub(crate) fn picture(ui: &egui::Ui, texture: &TextureHandle, rect: Rect, corner: impl Into<egui::CornerRadius>) {
     let size = texture.resolution_vec2();
     let scale = (rect.width() / size.x).max(rect.height() / size.y);
     let part = rect.size() / (size * scale);
@@ -255,6 +256,14 @@ impl PlaytimePage {
     #[cfg(debug_assertions)]
     pub fn card_picture(&self) -> Option<egui::ColorImage> {
         self.share.picture()
+    }
+
+    /// The game's cover, once it has been looked up.
+    pub fn cover(&mut self, ctx: &egui::Context, name: &str, entry: &Entry, config: &Config) -> Option<TextureHandle> {
+        let art = self.art.get_or_insert_with(|| Art::new(ctx.clone()));
+        art.collect(ctx);
+        art.want(name, entry, config);
+        art.get(name).map(|shown| shown.cover.clone())
     }
 
     /// The window's graphics device paints the share cards.
@@ -519,7 +528,12 @@ impl PlaytimePage {
         if !save {
             return false;
         }
-        if state.playtime.games.contains_key(&to) {
+        // The same program under its old name again, as after reading in a backup, joins its history.
+        let program = |game: &str| {
+            let path = &state.playtime.games.get(game)?.path;
+            Some(Path::new(path).file_name()?.to_ascii_lowercase())
+        };
+        if state.playtime.games.contains_key(&to) && program(name) != program(&to) {
             *notice = t("Diesen Namen gibt es schon.").into();
             return false;
         }

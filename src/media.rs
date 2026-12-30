@@ -16,6 +16,9 @@ pub struct Clip {
     pub when: String,
     pub bytes: u64,
     pub is_picture: bool,
+    /// Named like a recording and lying where ClipCinder puts it. Only such files are ever
+    /// deleted without asking.
+    in_place: bool,
     modified: SystemTime,
 }
 
@@ -44,11 +47,56 @@ fn describe(stem: &str) -> (String, String) {
     }
 }
 
-/// Clips and pictures in `folder`, newest first.
+/// Share cards are saved here; they are not clips.
+pub const SHARE_FOLDER: &str = "Share";
+
+/// Where a game's clips go, created if needed; the clip folder itself if that fails.
+pub fn game_folder(root: &Path, game: &str) -> PathBuf {
+    // Windows drops dots and spaces at the end of a folder's name ("skate.").
+    let name = game.trim_end_matches([' ', '.']);
+    let folder = root.join(name);
+    if name.is_empty() || name == SHARE_FOLDER || std::fs::create_dir_all(&folder).is_err() {
+        return root.into();
+    }
+    folder
+}
+
+/// The files in the clip folder and in its game folders.
+fn files(root: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    let entries = |folder: PathBuf| std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries(root.into()).flat_map(move |entry| {
+        let inside = entry.file_type().is_ok_and(|t| t.is_dir()) && entry.file_name() != SHARE_FOLDER;
+        match inside {
+            true => entries(entry.path()).collect::<Vec<_>>(),
+            false => vec![entry],
+        }
+    })
+}
+
+/// Moves recordings lying loose in the clip folder, as version 1.0.0 saved them, into their
+/// game's folder. Files the user named are left where they are, and nothing is overwritten.
+pub fn sort_into_folders(root: &Path) {
+    let loose: Vec<PathBuf> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    for path in loose {
+        let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let (game, when) = describe(stem);
+        if !path.is_file() || !["mp4", "png"].contains(&extension.as_str()) || when.is_empty() {
+            continue;
+        }
+        let Some(file) = path.file_name() else { continue };
+        let target = game_folder(root, &game).join(file);
+        if !target.exists()
+            && let Err(error) = std::fs::rename(&path, &target)
+        {
+            crate::log::error("clip not sorted", &error.to_string());
+        }
+    }
+}
+
+/// Clips and pictures in `folder` and its game folders, newest first.
 pub fn list(folder: &Path) -> Vec<Clip> {
-    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
-    let mut clips: Vec<Clip> = entries
-        .flatten()
+    let mut clips: Vec<Clip> = files(folder)
         .filter_map(|entry| {
             let path = entry.path();
             let extension = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -59,14 +107,22 @@ pub fn list(folder: &Path) -> Vec<Clip> {
             if path.file_stem()?.to_str()?.ends_with(".part") {
                 return None;
             }
-            let meta = entry.metadata().ok()?;
-            let (game, when) = describe(path.file_stem()?.to_str()?);
+            let meta = entry.metadata().ok().filter(|m| m.is_file())?;
+            let (mut game, when) = describe(path.file_stem()?.to_str()?);
+            let parent = path.parent()?;
+            let in_place = !when.is_empty()
+                && (parent == folder || parent.file_name()?.eq_ignore_ascii_case(game.trim_end_matches([' ', '.'])));
+            // A renamed clip stays with the game whose folder it is in.
+            if when.is_empty() && parent != folder {
+                game = parent.file_name()?.to_string_lossy().into_owned();
+            }
             Some(Clip {
                 file: path.file_name()?.to_str()?.to_string(),
                 game,
                 when,
                 bytes: meta.len(),
                 is_picture: extension == "png",
+                in_place,
                 modified: meta.modified().ok()?,
                 path,
             })
@@ -84,7 +140,7 @@ pub fn over_limit(clips: &[Clip], favorites: &[String], limit: u64) -> Vec<PathB
         // Own recordings end in the time stamp; exports carry a word behind it.
         let mut last = stem.rsplit(' ');
         let stamped = matches!((last.next(), last.next()), (Some(time), Some(date)) if is_stamp(date, time));
-        !clip.is_picture && !favorites.contains(&clip.file) && stamped
+        clip.in_place && !clip.is_picture && !favorites.contains(&clip.file) && stamped
     };
     // `clips` is sorted newest first.
     let recordings: Vec<&Clip> = clips.iter().filter(recorded).collect();
@@ -261,7 +317,7 @@ pub fn export(export: &Export) -> Result<PathBuf, String> {
 
 /// Half-written files of a run that was killed.
 pub fn remove_unfinished(folder: &Path) {
-    for path in std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()) {
+    for path in files(folder).map(|e| e.path()) {
         if path.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".part.mp4")) {
             let _ = std::fs::remove_file(path);
         }
@@ -336,6 +392,61 @@ fn encode(export: &Export, out: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Reads the names in the real clip folder and sorts empty stand-ins elsewhere.
+    #[test]
+    #[ignore = "reads this PC's clip folder"]
+    fn shows_how_the_real_clips_would_be_sorted() {
+        let real = PathBuf::from(std::env::var("USERPROFILE").unwrap()).join("Videos").join("ClipCinder");
+        let root = std::env::temp_dir().join(format!("clipcinder-dry-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for entry in std::fs::read_dir(real).unwrap().flatten().filter(|e| e.path().is_file()) {
+            std::fs::write(root.join(entry.file_name()), b"").unwrap();
+        }
+        sort_into_folders(&root);
+        for clip in list(&root) {
+            println!("{}", clip.path.strip_prefix(&root).unwrap().display());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recordings_are_sorted_into_game_folders() {
+        let root = std::env::temp_dir().join(format!("clipcinder-sort-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(SHARE_FOLDER)).unwrap();
+        for name in ["skate. 2026-12-30 10-00-00.mp4", "My best moment.mp4", "Share/ClipCinder 2026-12-30 1.png"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        sort_into_folders(&root);
+        assert!(root.join("skate").join("skate. 2026-12-30 10-00-00.mp4").is_file());
+        assert!(root.join("My best moment.mp4").is_file());
+        std::fs::rename(root.join("skate/skate. 2026-12-30 10-00-00.mp4"), root.join("skate/Kickflip.mp4")).unwrap();
+        let mut games: Vec<_> = list(&root).into_iter().map(|c| (c.file, c.game)).collect();
+        games.sort();
+        let expected = [("Kickflip.mp4", "skate"), ("My best moment.mp4", "My best moment")];
+        assert_eq!(games, expected.map(|(f, g)| (f.to_string(), g.to_string())));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A clip folder such as "Videos" also holds what other recorders saved.
+    #[test]
+    fn storage_limit_leaves_other_programs_folders_alone() {
+        let root = std::env::temp_dir().join(format!("clipcinder-limit-{}", std::process::id()));
+        let files = [
+            "OBS/2026-12-30 15-20-30.mp4",
+            "Other/Game 2026-12-30 10-00-00.mp4",
+            "Game/Game 2026-12-28 10-00-00.mp4",
+            "Game/Game 2026-12-29 10-00-00.mp4",
+        ];
+        for name in files {
+            std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let victims = over_limit(&list(&root), &[], 0);
+        assert_eq!(victims.len(), 1, "{victims:?}");
+        assert_eq!(victims[0].parent().unwrap().file_name().unwrap(), "Game");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn reads_game_and_date_from_the_file_name() {
         assert_eq!(
@@ -401,6 +512,7 @@ mod tests {
             when: String::new(),
             bytes: 100,
             is_picture: file.ends_with("png"),
+            in_place: true,
             modified: SystemTime::UNIX_EPOCH,
         };
         let newest_first = [

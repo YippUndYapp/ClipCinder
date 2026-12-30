@@ -565,7 +565,7 @@ fn save_png(image: &egui::ColorImage, clips: &Path) -> Result<PathBuf, String> {
     // Two saves at the same moment must not take the same name.
     static SAVING: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
     let _one = SAVING.get_or_init(Default::default).lock().map_err(|e| e.to_string())?;
-    let folder = clips.join("Share");
+    let folder = clips.join(crate::media::SHARE_FOLDER);
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let today = crate::playtime::today();
     let path = (1..)

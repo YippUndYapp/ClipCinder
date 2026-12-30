@@ -499,7 +499,15 @@ impl App {
                 scroll.show(ui, |ui| {
                     ui.set_max_width(ui.available_width().min(760.0));
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, theme::GAP);
-                    self.settings.show(ui, section, &mut self.draft, state, &self.taken_keys, &self.updater);
+                    self.settings.show(
+                        ui,
+                        section,
+                        &mut self.draft,
+                        state,
+                        &self.taken_keys,
+                        &self.updater,
+                        &self.shared,
+                    );
                 });
             });
         });
@@ -594,7 +602,7 @@ impl eframe::App for App {
                 return self.settings_page(ui, &state, section);
             }
             egui::ScrollArea::vertical().id_salt(self.page).auto_shrink(false).show(ui, |ui| match self.page {
-                Page::Library => self.library.show(ui, &state, &mut self.draft, &self.shared),
+                Page::Library => self.library.show(ui, &state, &mut self.draft, &self.shared, &mut self.playtime),
                 _ => {
                     self.playtime.show(ui, &state, &mut self.draft, &self.shared, &mut self.notice);
                 }

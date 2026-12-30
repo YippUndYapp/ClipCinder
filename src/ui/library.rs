@@ -12,10 +12,12 @@ use eframe::egui::{self, Color32, TextureHandle};
 use super::{theme, timeline, widgets};
 use crate::config::{Config, own_names};
 use crate::engine::{Shared, State, Upload};
+use crate::games::OWN_MARK;
 use crate::media::{self, Clip, Export, Info, Target};
 use crate::player::{self, Player};
 use crate::playtime::{Period, format_duration};
 use crate::sounds::{self, Tone};
+use crate::ui::playtime::PlaytimePage;
 use crate::upload;
 use crate::{recorder, win};
 
@@ -114,7 +116,6 @@ struct Editor {
     tracks: Vec<(bool, f32)>,
     share_limit: Option<u32>,
     name: String,
-    confirm_delete: bool,
     renaming: bool,
     /// A timeline handle has the keyboard focus.
     grip_focused: bool,
@@ -136,7 +137,6 @@ impl Editor {
             share_limit: Some(10),
             start: 0.0,
             position: 0.0,
-            confirm_delete: false,
             renaming: false,
             grip_focused: false,
             player: None,
@@ -194,6 +194,8 @@ pub struct Library {
     search: String,
     game: Option<String>,
     only_favorites: bool,
+    /// The clip the delete question is about.
+    deleting: Option<PathBuf>,
     frames: Frames,
     lengths: Lengths,
     editor: Option<Editor>,
@@ -201,6 +203,9 @@ pub struct Library {
     hover: Option<Hover>,
     previous: Option<Hover>,
 }
+
+/// A game in the row above the clips, in the shape of a cover.
+const TILE: egui::Vec2 = egui::vec2(112.0, 168.0);
 
 /// Long enough that sweeping the mouse across the library starts nothing.
 const HOVER_WAIT: Duration = Duration::from_millis(300);
@@ -272,6 +277,7 @@ impl Library {
             search: String::new(),
             game: None,
             only_favorites: false,
+            deleting: None,
             frames: Frames::new(ctx.clone()),
             lengths: Lengths::new(ctx),
             editor: None,
@@ -401,7 +407,7 @@ impl Library {
     #[cfg(debug_assertions)]
     pub fn preview_file_actions(&mut self) {
         if let Some(editor) = &mut self.editor {
-            editor.confirm_delete = true;
+            self.deleting = Some(editor.clip.path.clone());
             editor.renaming = true;
         }
     }
@@ -412,7 +418,14 @@ impl Library {
     }
 
     /// Returns `true` when `draft` changed and has to be applied.
-    pub fn show(&mut self, ui: &mut egui::Ui, state: &State, draft: &mut Config, shared: &Shared) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &State,
+        draft: &mut Config,
+        shared: &Shared,
+        art: &mut PlaytimePage,
+    ) {
         let version = (state.library_version, state.config.clips_dir.clone(), state.config.game_names.clone());
         if self.seen_version.as_ref() != Some(&version) {
             self.clips = media::list(&version.1);
@@ -428,13 +441,56 @@ impl Library {
         self.previous = self.hover.take();
         match self.editor.take() {
             Some(editor) => self.editor = self.edit(ui, editor, draft, shared),
-            None => self.grid(ui, state, draft, shared),
+            None => self.grid(ui, state, draft, shared, art),
         }
         self.previous = None;
+        self.ask_to_delete(ui.ctx(), draft, shared);
+    }
+
+    /// Deleting always asks first.
+    fn ask_to_delete(&mut self, ctx: &egui::Context, draft: &mut Config, shared: &Shared) {
+        let Some(path) = self.deleting.clone() else { return };
+        let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let (mut for_good, mut to_bin, mut cancel) = (false, false, false);
+        let frame = theme::card().fill(theme::CHROME).stroke(egui::Stroke::new(1.0, theme::LINE));
+        let modal = egui::Modal::new(egui::Id::unique("delete-clip")).frame(frame).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+            ui.label(theme::headline(t("Wirklich löschen?"), 18.0));
+            ui.label(&file);
+            ui.label(theme::muted(t("Dauerhaft gelöschte Dateien lassen sich nicht zurückholen.")));
+            ui.horizontal_wrapped(|ui| {
+                let danger = theme::button(theme::icon::DELETE, t("Dauerhaft löschen"));
+                for_good = ui.add(danger.fill(theme::RECORDING.gamma_multiply(0.35))).clicked();
+                to_bin = ui.button(t("In den Papierkorb")).clicked();
+                cancel = ui.button(t("Abbrechen")).clicked();
+            });
+        });
+        if cancel || modal.should_close() {
+            self.deleting = None;
+        }
+        if !for_good && !to_bin {
+            return;
+        }
+        self.deleting = None;
+        // Players hold the file open.
+        (self.editor, self.hover, self.previous) = (None, None, None);
+        let gone = match for_good {
+            true => std::fs::remove_file(&path).is_ok(),
+            false => win::recycle(&path),
+        };
+        let mut state = shared.lock().unwrap();
+        match gone {
+            true => {
+                draft.favorites.retain(|f| *f != file);
+                state.library_version += 1;
+            }
+            false => state.message = t("Der Clip konnte nicht gelöscht werden.").into(),
+        }
     }
 
     /// One tile per game, with its newest picture and the time played.
-    fn games(&mut self, ui: &mut egui::Ui, state: &State) {
+    fn games(&mut self, ui: &mut egui::Ui, state: &State, draft: &Config, art: &mut PlaytimePage) {
         let mut games: Vec<(String, u64)> =
             state.playtime.ranking(Period::All, "").iter().map(|(name, _, s)| (name.to_string(), *s)).collect();
         for clip in &self.clips {
@@ -454,18 +510,27 @@ impl Library {
                     let picture = self.clips.iter().find(|c| c.game == *game && !c.is_picture).map(|c| c.path.clone());
                     let selected = self.game.as_deref() == Some(game);
                     ui.vertical(|ui| {
-                        ui.set_width(150.0);
+                        ui.set_width(TILE.x);
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        let (rect, response) = ui.allocate_exact_size(egui::vec2(150.0, 84.0), egui::Sense::click());
+                        let (rect, response) = ui.allocate_exact_size(TILE, egui::Sense::click());
                         response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, game));
                         ui.painter().rect_filled(rect, 8, theme::CARD);
-                        let texture = picture.and_then(|path| self.frames.get(ui.ctx(), (path, 10, THUMB)));
+                        // The game's cover; without one, a frame of its newest clip.
+                        // Looked up once the tile is on screen, so a large library costs nothing unseen.
+                        let entry = state.playtime.games.get(game).filter(|_| ui.is_rect_visible(rect));
+                        let texture = entry
+                            .and_then(|entry| art.cover(ui.ctx(), game, entry, draft))
+                            .or_else(|| picture.and_then(|path| self.frames.get(ui.ctx(), (path, 10, THUMB))));
                         match texture {
-                            Some(texture) => {
-                                egui::Image::new((texture.id(), rect.size())).corner_radius(8).paint_at(ui, rect)
-                            }
+                            Some(texture) => crate::ui::playtime::picture(ui, &texture, rect, 8),
                             None => {
-                                let initial = game.chars().next().unwrap_or('?').to_string();
+                                let initial = game
+                                    .strip_prefix(OWN_MARK)
+                                    .unwrap_or(game)
+                                    .chars()
+                                    .next()
+                                    .unwrap_or('?')
+                                    .to_string();
                                 let font = theme::headline_font(30.0);
                                 ui.painter().text(
                                     rect.center(),
@@ -481,9 +546,11 @@ impl Library {
                             ui.painter().rect_stroke(rect, 8, stroke, egui::StrokeKind::Inside);
                         }
                         ui.add(egui::Label::new(theme::headline(game, 13.0)).truncate());
-                        let count = tf("Clips: {0}", &[&clips]);
-                        let played = if *seconds > 0 { format_duration(*seconds) + " · " } else { String::new() };
-                        ui.add(egui::Label::new(theme::muted(played + &count).size(12.0)).truncate());
+                        // One line each: a cover is too narrow for both.
+                        if *seconds > 0 {
+                            ui.add(egui::Label::new(theme::muted(format_duration(*seconds)).size(12.0)).truncate());
+                        }
+                        ui.add(egui::Label::new(theme::muted(tf("Clips: {0}", &[&clips])).size(12.0)).truncate());
                         if response.clicked() {
                             self.game = (!selected).then(|| game.clone());
                         }
@@ -493,8 +560,8 @@ impl Library {
         });
     }
 
-    fn grid(&mut self, ui: &mut egui::Ui, state: &State, draft: &mut Config, shared: &Shared) {
-        self.games(ui, state);
+    fn grid(&mut self, ui: &mut egui::Ui, state: &State, draft: &mut Config, shared: &Shared, art: &mut PlaytimePage) {
+        self.games(ui, state, draft, art);
         ui.horizontal(|ui| {
             ui.label(theme::headline(self.game.as_deref().unwrap_or_else(|| t("Alle Clips")), 15.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -656,6 +723,11 @@ impl Library {
                 if folder.on_hover_text(t("Im Ordner zeigen")).clicked() {
                     win::reveal(&clip.path);
                 }
+                let trash = ui.add(egui::Button::new(theme::icon(theme::icon::DELETE)).frame_when_inactive(false));
+                trash.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t("Löschen")));
+                if trash.on_hover_text(t("Löschen")).clicked() {
+                    self.deleting = Some(clip.path.clone());
+                }
             });
 
             // The whole card, including the free space in the footer.
@@ -667,6 +739,9 @@ impl Library {
                 }
                 if ui.button((theme::icon(theme::icon::FOLDER), t("Im Ordner zeigen"))).clicked() {
                     win::reveal(&clip.path);
+                }
+                if ui.button((theme::icon(theme::icon::DELETE), t("Löschen"))).clicked() {
+                    self.deleting = Some(clip.path.clone());
                 }
             });
 
@@ -689,26 +764,8 @@ impl Library {
             ui.label(theme::headline(&editor.clip.game, 16.0));
             ui.label(theme::muted(&editor.clip.when));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let delete = match editor.confirm_delete {
-                    true => ui.add(
-                        theme::button(theme::icon::DELETE, t("Wirklich löschen?"))
-                            .fill(theme::RECORDING.gamma_multiply(0.35)),
-                    ),
-                    false => theme::icon_button(ui, theme::icon::DELETE, t("In den Papierkorb")),
-                };
-                if delete.clicked() {
-                    if !editor.confirm_delete {
-                        editor.confirm_delete = true;
-                    } else {
-                        editor.player = None;
-                        let gone = win::recycle(&editor.clip.path);
-                        let mut state = shared.lock().unwrap();
-                        match gone {
-                            true => state.library_version += 1,
-                            false => state.message = t("Der Clip konnte nicht gelöscht werden.").into(),
-                        }
-                        close = gone;
-                    }
+                if theme::icon_button(ui, theme::icon::DELETE, t("Löschen")).clicked() {
+                    self.deleting = Some(editor.clip.path.clone());
                 }
                 if theme::icon_button(ui, theme::icon::RENAME, t("Umbenennen")).clicked() {
                     editor.renaming = !editor.renaming;

@@ -1,7 +1,9 @@
 //! The settings pages and the quick menu. Changes apply by themselves.
 
+use crate::engine::Shared;
 use crate::games;
 use crate::i18n::{self, t, tf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -59,6 +61,8 @@ impl Drop for MicTest {
 pub struct Settings {
     /// What the backup's copy button did, and when.
     copied: Option<(&'static str, std::time::Instant)>,
+    /// The dialog for a backup to read in, while it is open.
+    importing: Option<std::sync::mpsc::Receiver<Option<String>>>,
     choices: Choices,
     autostart: bool,
     /// When the music player was last looked for, and what to say about it.
@@ -180,6 +184,7 @@ impl Settings {
     pub fn new() -> Self {
         Self {
             copied: None,
+            importing: None,
             choices: Choices::default(),
             autostart: win::autostart_enabled(),
             music: None,
@@ -270,6 +275,7 @@ impl Settings {
         ui.button(t("Alle Ton-Einstellungen")).clicked()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -278,12 +284,13 @@ impl Settings {
         state: &State,
         taken_keys: &str,
         updater: &Updater,
+        shared: &Shared,
     ) {
         match section {
             Section::Clips => clips(ui, draft, taken_keys),
             Section::Quality => quality(ui, draft),
             Section::Audio => self.audio(ui, draft, state),
-            Section::General => self.general(ui, draft, updater),
+            Section::General => self.general(ui, draft, updater, shared),
         }
     }
 
@@ -488,7 +495,7 @@ impl Settings {
         }
     }
 
-    fn general(&mut self, ui: &mut egui::Ui, draft: &mut Config, updater: &Updater) {
+    fn general(&mut self, ui: &mut egui::Ui, draft: &mut Config, updater: &Updater, shared: &Shared) {
         page_header(ui, theme::icon::SETTINGS, t("Allgemein"), t("Speicherort, Platz und Start."));
         theme::section(ui, t("Speicher"), |ui| {
             widgets::setting(ui, t("Clip-Ordner"), "", |ui| {
@@ -533,6 +540,28 @@ impl Settings {
                 }
                 widgets::switch(ui, &mut draft.playtime_backup, title);
             });
+            let hint =
+                t("Stellt deine Spielzeit aus einer Sicherungsdatei wieder her, zum Beispiel nach einem PC-Wechsel.");
+            widgets::setting(ui, t("Sicherung einlesen"), hint, |ui| {
+                let pick = theme::button(theme::icon::OPEN, t("Datei auswählen …"));
+                if ui.add_enabled(self.importing.is_none(), pick).clicked() {
+                    let (send, answer) = std::sync::mpsc::channel();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let _ = send.send(win::pick_backup());
+                        ctx.request_repaint();
+                    });
+                    self.importing = Some(answer);
+                }
+            });
+            if let Some(answer) = &self.importing
+                && let Ok(file) = answer.try_recv()
+            {
+                self.importing = None;
+                if let Some(file) = file {
+                    read_backup(Path::new(&file), draft, shared);
+                }
+            }
             if let Some((note, when)) = self.copied
                 && when.elapsed().as_secs() < 6
             {
@@ -627,6 +656,24 @@ fn updates(ui: &mut egui::Ui, draft: &mut Config, updater: &Updater) {
             }
         });
     });
+}
+
+fn read_backup(file: &Path, draft: &Config, shared: &Shared) {
+    let mut state = shared.lock().unwrap();
+    let playtime = std::sync::Arc::make_mut(&mut state.playtime);
+    let read = playtime.import(file);
+    for (from, to) in &draft.game_names {
+        playtime.rename(from, to);
+    }
+    let saved = read.then(|| playtime.save());
+    state.message = match saved {
+        None => t("Diese Datei ist keine Sicherung von ClipCinder.").into(),
+        Some(Ok(())) => t("Spielzeit eingelesen.").into(),
+        Some(Err(error)) => {
+            crate::log::error("imported playtime not saved", &error);
+            tf("Spielzeit nicht gespeichert: {0}", &[&error])
+        }
+    };
 }
 
 /// Puts the backup folder on the clipboard, with today's copy in it. Says what happened.

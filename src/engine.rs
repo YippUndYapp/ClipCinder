@@ -96,7 +96,10 @@ pub fn start(config: Config) -> (Sender<Command>, Shared) {
         if rescue(&state) {
             let _ = std::fs::remove_dir_all(buffer_dir());
         }
-        media::remove_unfinished(&state.lock().unwrap().config.clips_dir.clone());
+        let clips = state.lock().unwrap().config.clips_dir.clone();
+        media::remove_unfinished(&clips);
+        media::sort_into_folders(&clips);
+        state.lock().unwrap().library_version += 1;
         let mut engine = Engine::new(state);
         engine.back_up();
         let mut next_tick = Instant::now();
@@ -138,7 +141,7 @@ fn marker() -> PathBuf {
 fn rescue(shared: &Shared) -> bool {
     let Some(first) = std::fs::read_to_string(marker()).ok().and_then(|n| n.trim().parse().ok()) else { return true };
     let config = shared.lock().unwrap().config.clone();
-    let out = config.clips_dir.join(file_name("Desktop", "mp4"));
+    let out = new_file(&config, "Desktop", "mp4");
     let message = match recorder::rescue(&buffer_dir(), first, &config, &out) {
         Ok(()) => {
             tf("Aufnahme nach einem Absturz gerettet: {0}", &[&out.file_stem().unwrap_or_default().to_string_lossy()])
@@ -166,8 +169,13 @@ fn needs_restart(old: &Config, new: &Config) -> bool {
         || old.active_tracks().iter().map(|t| &t.source).ne(new.active_tracks().iter().map(|t| &t.source))
 }
 
-fn file_name(game: &str, extension: &str) -> String {
+/// A new file in the game's folder.
+fn new_file(config: &Config, game: &str, extension: &str) -> PathBuf {
     let game: String = game.chars().map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    media::game_folder(&config.clips_dir, &game).join(file_name(&game, extension))
+}
+
+fn file_name(game: &str, extension: &str) -> String {
     let (year, month, day, hour, minute, second) = win::local_time();
     let name = format!("{game} {year:04}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}");
     number_repeats(name, extension)
@@ -383,7 +391,7 @@ impl Engine {
     fn write(&self, saver: std::io::Result<Saver>, clip: bool) {
         let label = if clip { t("Clip") } else { t("Aufnahme") };
         let config = self.config();
-        let out = config.clips_dir.join(file_name(&self.game_name(), "mp4"));
+        let out = new_file(&config, &self.game_name(), "mp4");
         let shared = self.shared.clone();
         let writing = self.writing.clone();
         writing.fetch_add(1, Ordering::SeqCst);
@@ -477,7 +485,7 @@ impl Engine {
 
     fn screenshot(&self) {
         let config = self.config();
-        let out = config.clips_dir.join(file_name(&self.game_name(), "png"));
+        let out = new_file(&config, &self.game_name(), "png");
         let shared = self.shared.clone();
         thread::spawn(move || {
             let result = recorder::screenshot(config.monitor, &out);
@@ -542,7 +550,7 @@ impl Engine {
         {
             // On quit there is no time for a thread: write the recording before leaving.
             let config = self.config();
-            let out = config.clips_dir.join(file_name(&self.game_name(), "mp4"));
+            let out = new_file(&config, &self.game_name(), "mp4");
             let saved = recorder.saver(&config, Some(from)).map_err(|e| e.to_string()).and_then(|s| s.save(&out));
             match saved {
                 Ok(()) => drop(std::fs::remove_file(marker())),
@@ -600,6 +608,7 @@ mod tests {
         let lengths: Vec<f64> = videos.iter().filter_map(|c| media::info(&c.path)).map(|i| i.seconds).collect();
         assert_eq!(lengths.len(), 2, "{lengths:?}");
         assert!(lengths.iter().all(|s| *s > 3.0), "{lengths:?}");
+        assert!(videos.iter().all(|c| c.path.parent() == Some(&config.clips_dir.join("Desktop"))));
     }
 
     /// The real loop end to end, in a temporary profile so no running ClipCinder is touched.
@@ -654,6 +663,9 @@ mod tests {
         let both = lengths();
         println!("clips: {both:?} {}", shared.lock().unwrap().message);
         assert_eq!(both.len(), 2);
+        let folders: Vec<_> = media::list(&clips_dir).iter().map(|c| c.path.parent().unwrap().to_path_buf()).collect();
+        println!("folders: {folders:?}");
+        assert!(folders.contains(&clips_dir.join("Desktop")) && folders.contains(&clips_dir.join("(+) ffplay")));
         assert!(both.iter().all(|&s| s >= 7.0));
         let playtime = shared.lock().unwrap().playtime.clone();
         assert!(playtime.games.values().any(|e| e.path.eq_ignore_ascii_case(&ffplay) && e.seconds >= 10));

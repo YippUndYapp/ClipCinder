@@ -188,6 +188,15 @@ impl Playtime {
         self.games.values().map(|e| e.seconds).sum()
     }
 
+    /// Adds what a backup knows, for example from another PC. A day played on both counts once,
+    /// with the longer time. `false` for anything ClipCinder did not write.
+    pub fn import(&mut self, file: &Path) -> bool {
+        let text = std::fs::read(file).ok().and_then(|bytes| unseal(&bytes));
+        let Some(other) = text.and_then(|text| serde_json::from_slice::<Self>(&text).ok()) else { return false };
+        self.merge(other);
+        true
+    }
+
     /// Moves a game's history to another name; times already there for the same day are not added twice.
     pub fn rename(&mut self, from: &str, to: &str) {
         if from != to
@@ -301,6 +310,24 @@ fn places() -> [PathBuf; 2] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_backup_adds_its_time_once_and_a_changed_one_nothing() {
+        let file = std::env::temp_dir().join(format!("clipcinder-import-{}.dat", std::process::id()));
+        let mut old = super::Playtime::default();
+        old.add("Deadlock", "d.exe", "2026-12-29", 100);
+        let mut bytes = super::seal(&serde_json::to_vec(&old).unwrap()).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        let mut new = super::Playtime::default();
+        new.add("Deadlock", "d.exe", "2026-12-30", 50);
+        assert!(new.import(&file) && new.import(&file));
+        assert_eq!(new.games["Deadlock"].seconds, 150);
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(!new.import(&file));
+        assert_eq!(new.games["Deadlock"].seconds, 150);
+        std::fs::remove_file(file).unwrap();
+    }
+
     use super::*;
 
     #[test]

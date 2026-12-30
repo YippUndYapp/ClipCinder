@@ -458,6 +458,10 @@ pub fn pick_program() -> Option<String> {
     pick_file(t("Programm"), "*.exe")
 }
 
+pub fn pick_backup() -> Option<String> {
+    pick_file(t("Sicherung"), "backup-*.dat;*.dat")
+}
+
 pub fn pick_picture() -> Option<String> {
     pick_file(t("Bilder"), "*.png;*.jpg;*.jpeg;*.webp")
 }

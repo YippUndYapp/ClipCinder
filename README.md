@@ -12,7 +12,7 @@ ClipCinder saves the last moments of your game with one key press and counts how
 - Names come from Steam, Epic or the game itself. A game that is not detected can be added by picking its .exe; those carry a (+) and can be renamed, so they never mix with detected games
 - A library of your games with 7 days, 30 days, year and all time
 - Share one game or your top 5 as a picture or as text: 5 templates, 3 formats, your own colors, lines and GIF stickers
-- Your playtime is stored encrypted, backed up daily and kept when you uninstall
+- Your playtime is stored encrypted, backed up daily and kept when you uninstall. Copy the backup to a USB stick and read it in on your new PC
 
 ## Built in Rust to stay out of the way
 
@@ -32,6 +32,7 @@ In the tray nothing is drawn.
 
 ## Clips and recordings
 
+- One folder per game in your clip folder, and deleting right in the program, always after asking
 - Save the last 10 seconds up to 10 minutes (Alt+F10)
 - Record (Alt+F9), take screenshots (Alt+F11), set bookmarks (Alt+F8)
 - Up to 5 separate audio tracks in one file: game, microphone, apps, desktop, music

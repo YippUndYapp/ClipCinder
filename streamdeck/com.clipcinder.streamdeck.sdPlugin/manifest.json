@@ -1,0 +1,101 @@
+{
+  "Name": "ClipCinder",
+  "Version": "1.0.0.0",
+  "PropertyInspectorPath": "ui/status.html",
+  "Author": "Yipp und Yapp",
+  "Description": "Control ClipCinder from your Stream Deck: save the last moments as a clip, take screenshots, start and stop long recordings with a blinking red light and running time, set bookmarks and open ClipCinder. ClipCinder must be installed; a check mark shows that it worked.",
+  "Category": "ClipCinder",
+  "CategoryIcon": "images/category",
+  "Icon": "images/plugin",
+  "CodePath": "clipcinder-deck.exe",
+  "CodePathWin": "clipcinder-deck.exe",
+  "SDKVersion": 2,
+  "Software": {
+    "MinimumVersion": "6.4"
+  },
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "UUID": "com.clipcinder.streamdeck",
+  "Actions": [
+    {
+      "UUID": "com.clipcinder.streamdeck.clip",
+      "Name": "Clip",
+      "Tooltip": "Save the last moments as a clip",
+      "Icon": "images/clip",
+      "States": [
+        {
+          "Image": "images/clip-key",
+          "TitleAlignment": "bottom"
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ]
+    },
+    {
+      "UUID": "com.clipcinder.streamdeck.screenshot",
+      "Name": "Screenshot",
+      "Tooltip": "Save a screenshot",
+      "Icon": "images/screenshot",
+      "States": [
+        {
+          "Image": "images/screenshot-key",
+          "TitleAlignment": "bottom"
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ]
+    },
+    {
+      "UUID": "com.clipcinder.streamdeck.record",
+      "Name": "Long Recording",
+      "Tooltip": "Start or stop a recording; shows a red light and the running time",
+      "Icon": "images/record",
+      "States": [
+        {
+          "Image": "images/record-key",
+          "TitleAlignment": "bottom"
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true
+    },
+    {
+      "UUID": "com.clipcinder.streamdeck.bookmark",
+      "Name": "Bookmark",
+      "Tooltip": "Mark this moment in the running recording",
+      "Icon": "images/bookmark",
+      "States": [
+        {
+          "Image": "images/bookmark-key",
+          "TitleAlignment": "bottom"
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ]
+    },
+    {
+      "UUID": "com.clipcinder.streamdeck.open",
+      "Name": "Open ClipCinder",
+      "Tooltip": "Show the ClipCinder window",
+      "Icon": "images/open",
+      "States": [
+        {
+          "Image": "images/open-key",
+          "TitleAlignment": "bottom"
+        }
+      ],
+      "Controllers": [
+        "Keypad"
+      ]
+    }
+  ]
+}

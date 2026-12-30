@@ -1,0 +1,661 @@
+//! The background loop: counts playtime, runs the replay buffer and saves clips.
+//! It never depends on the window, which may be hidden.
+
+use crate::i18n::{t, tf};
+use crate::log;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::audio::{self, Channel};
+use crate::config::{self, Config, Source};
+use crate::games::{self, Detector, Game};
+use crate::media;
+use crate::playtime::{self, Playtime};
+use crate::recorder::{self, Recorder, Saver, Video};
+use crate::sounds::{self, Tone};
+use crate::win;
+
+#[derive(Clone)]
+pub enum Command {
+    /// `None` = the standard clip length.
+    SaveClip(Option<u32>),
+    ToggleRecording,
+    Screenshot,
+    Bookmark,
+    Apply(Box<Config>),
+    Quit,
+}
+
+#[derive(Clone, Default)]
+pub struct State {
+    pub config: Config,
+    /// Shared with the window, which copies the state for every frame.
+    pub playtime: Arc<Playtime>,
+    pub running: Vec<Game>,
+    pub buffering: bool,
+    pub recording_since: Option<Instant>,
+    pub message: String,
+    /// Level and volume of every recorded track, while something is recording.
+    pub meters: Vec<(Source, Arc<Channel>)>,
+    /// Raised whenever a new clip or picture appeared in the clip folder.
+    pub library_version: u64,
+    /// The running or last upload, until the user closes it.
+    pub upload: Option<Upload>,
+    /// How often each `Kind` of saving worked and failed, for whoever waits for the outcome.
+    pub results: [(u32, u32); 3],
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Clip,
+    Screenshot,
+    Bookmark,
+}
+
+impl State {
+    fn count(&mut self, kind: Kind, worked: bool) {
+        let (good, bad) = &mut self.results[kind as usize];
+        *if worked { good } else { bad } += 1;
+    }
+}
+
+#[derive(Clone)]
+pub struct Upload {
+    pub name: String,
+    /// `None` while still uploading; then the link or what went wrong.
+    pub result: Option<Result<String, String>>,
+}
+
+pub type Shared = Arc<Mutex<State>>;
+
+pub fn start(config: Config) -> (Sender<Command>, Shared) {
+    let (sender, receiver) = mpsc::channel();
+    let mut playtime = Playtime::load();
+    // Backups and second copies may still know a game by the name it had before.
+    for (from, to) in &config.game_names {
+        playtime.rename(from, to);
+    }
+    let shared: Shared = Arc::new(Mutex::new(State { config, playtime: Arc::new(playtime), ..State::default() }));
+    {
+        let mut state = shared.lock().unwrap();
+        if state.config.was_damaged {
+            let aside = config::data_dir().join("config.damaged.json");
+            state.message = tf(
+                "Die Einstellungen waren beschädigt und stehen auf Standard. Die alte Datei: {0}",
+                &[&aside.display()],
+            );
+        }
+    }
+    let state = shared.clone();
+    thread::spawn(move || {
+        // Links left over from a crash in the middle of saving.
+        if rescue(&state) {
+            let _ = std::fs::remove_dir_all(buffer_dir());
+        }
+        media::remove_unfinished(&state.lock().unwrap().config.clips_dir.clone());
+        let mut engine = Engine::new(state);
+        engine.back_up();
+        let mut next_tick = Instant::now();
+        loop {
+            match receiver.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+                Ok(Command::SaveClip(seconds)) => engine.save_clip(seconds),
+                Ok(Command::ToggleRecording) => engine.toggle_recording(),
+                Ok(Command::Screenshot) => engine.screenshot(),
+                Ok(Command::Bookmark) => engine.bookmark(),
+                Ok(Command::Apply(config)) => engine.apply(*config),
+                Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    engine.tick();
+                    next_tick = Instant::now() + Duration::from_secs(2);
+                }
+            }
+        }
+        engine.shut_down();
+        crate::update::start_pending();
+        std::process::exit(0);
+    });
+    (sender, shared)
+}
+
+/// How often the running programs are looked at while the front window stays the same.
+const SCAN_EVERY: Duration = Duration::from_secs(10);
+
+fn buffer_dir() -> PathBuf {
+    config::data_dir().join("buffer")
+}
+
+/// Present while a recording runs; holds the number of its first part.
+fn marker() -> PathBuf {
+    buffer_dir().join("recording")
+}
+
+/// A recording cut off by a crash or a power failure is still in the buffer: make a video of it.
+/// `false` if the buffer holds footage that could not be made safe and must not be emptied.
+fn rescue(shared: &Shared) -> bool {
+    let Some(first) = std::fs::read_to_string(marker()).ok().and_then(|n| n.trim().parse().ok()) else { return true };
+    let config = shared.lock().unwrap().config.clone();
+    let out = config.clips_dir.join(file_name("Desktop", "mp4"));
+    let message = match recorder::rescue(&buffer_dir(), first, &config, &out) {
+        Ok(()) => {
+            tf("Aufnahme nach einem Absturz gerettet: {0}", &[&out.file_stem().unwrap_or_default().to_string_lossy()])
+        }
+        Err(error) => {
+            log::error("recording not rescued", &error);
+            // Moved aside instead of deleted. Nothing to move means nothing to lose.
+            match recorder::keep(&buffer_dir()) {
+                Some(place) => tf("Die Aufnahmeteile bleiben erhalten in {0}", &[&place.display()]),
+                None => return error == "no parts",
+            }
+        }
+    };
+    let mut state = shared.lock().unwrap();
+    state.library_version += 1;
+    state.message = message;
+    true
+}
+
+/// Whether the running recorder has to be restarted to honour `new`.
+fn needs_restart(old: &Config, new: &Config) -> bool {
+    old.fps != new.fps
+        || old.bitrate_mbit != new.bitrate_mbit
+        || old.monitor != new.monitor
+        || old.active_tracks().iter().map(|t| &t.source).ne(new.active_tracks().iter().map(|t| &t.source))
+}
+
+fn file_name(game: &str, extension: &str) -> String {
+    let game: String = game.chars().map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    let (year, month, day, hour, minute, second) = win::local_time();
+    let name = format!("{game} {year:04}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}");
+    number_repeats(name, extension)
+}
+
+/// Two saves within one second must not overwrite each other. The first file may not exist yet,
+/// so the names handed out are remembered instead of looking at the folder.
+fn number_repeats(name: String, extension: &str) -> String {
+    static LAST: Mutex<(String, u32)> = Mutex::new((String::new(), 1));
+    let mut last = LAST.lock().unwrap();
+    let full = format!("{name}.{extension}");
+    if last.0 != full {
+        *last = (full.clone(), 1);
+        return full;
+    }
+    last.1 += 1;
+    format!("{name} {}.{extension}", last.1)
+}
+
+struct Engine {
+    shared: Shared,
+    detector: Detector,
+    /// The last look at the running programs, and the games among them.
+    processes: Vec<win::Process>,
+    running: Vec<Game>,
+    scanned: Option<Instant>,
+    /// The window that was in front then.
+    front: usize,
+    /// Playtime that is not on disk yet.
+    unsaved: bool,
+    recorder: Option<Recorder>,
+    encoder: Option<&'static str>,
+    /// Part the running recording started with.
+    recording_from: Option<usize>,
+    retry_at: Instant,
+    /// Clips still being written; the recorder must not stop under them.
+    writing: Arc<AtomicUsize>,
+    /// The running recording was started because a game started.
+    session: bool,
+    /// Set when new settings need a fresh recorder.
+    restart: bool,
+    ticked: Instant,
+    saved: Instant,
+    /// Time not yet written into the playtime, to not lose fractions of seconds.
+    pending: Duration,
+}
+
+impl Engine {
+    fn new(shared: Shared) -> Self {
+        let now = Instant::now();
+        Self {
+            shared,
+            detector: Detector::default(),
+            processes: Vec::new(),
+            running: Vec::new(),
+            scanned: None,
+            front: 0,
+            unsaved: false,
+            recorder: None,
+            encoder: None,
+            recording_from: None,
+            retry_at: now,
+            writing: Arc::default(),
+            restart: false,
+            session: false,
+            ticked: now,
+            saved: now,
+            pending: Duration::ZERO,
+        }
+    }
+
+    fn message(&self, text: impl Into<String>) {
+        self.shared.lock().unwrap().message = text.into();
+    }
+
+    fn config(&self) -> Config {
+        self.shared.lock().unwrap().config.clone()
+    }
+
+    fn game_name(&self) -> String {
+        self.shared.lock().unwrap().running.first().map_or("Desktop".into(), |g| g.name.clone())
+    }
+
+    fn tick(&mut self) {
+        let config = self.config();
+        // Listing every process is the one costly thing done all day. A game takes the front when it
+        // starts and gives it up when it ends, so a change there is looked into at once.
+        let front = win::front_window();
+        if front != self.front || self.scanned.is_none_or(|t| t.elapsed() >= SCAN_EVERY) {
+            self.front = front;
+            self.processes = win::processes();
+            self.running = self.detector.running(&self.processes, &config);
+            self.scanned = Some(Instant::now());
+        }
+        let running = self.running.clone();
+
+        // Capped, so time spent in standby is never counted.
+        self.pending += self.ticked.elapsed().min(Duration::from_secs(5));
+        self.ticked = Instant::now();
+        let seconds = self.pending.as_secs();
+        self.pending -= Duration::from_secs(seconds);
+        let changed = {
+            let mut state = self.shared.lock().unwrap();
+            // Only games that were already running at the last tick have played this time.
+            let day = playtime::today();
+            let played: Vec<Game> =
+                running.iter().filter(|g| state.running.iter().any(|r| r.name == g.name)).cloned().collect();
+            if seconds > 0 && !played.is_empty() {
+                self.unsaved = true;
+                let playtime = Arc::make_mut(&mut state.playtime);
+                for game in played {
+                    playtime.add(&game.name, &game.path, &day, seconds);
+                }
+            }
+            let changed = state.running != running;
+            state.running = running.clone();
+            changed
+        };
+        if changed || self.saved.elapsed() > Duration::from_secs(30) {
+            self.store();
+        }
+
+        self.run_buffer(&config, !running.is_empty());
+        self.follow_session(&config, !running.is_empty());
+        if let Some(recorder) = &self.recorder {
+            recorder.prune(&config, self.recording_from);
+            let playing = if recorder.tracks.iter().any(|t| t.source == Source::Music) {
+                audio::playing_pids()
+            } else {
+                Vec::new()
+            };
+            for (track, target) in recorder.tracks.iter().zip(&recorder.targets) {
+                let pid = match &track.source {
+                    Source::App(exe) => games::root_pid(&self.processes, exe),
+                    Source::Game => running.first().map(|g| g.pid),
+                    Source::Music => games::music_pid(&self.processes, &config.music_apps, &playing),
+                    _ => None,
+                };
+                target.store(pid.unwrap_or(0), Ordering::Relaxed);
+            }
+        }
+        let meters = self.recorder.as_ref().map_or_else(Vec::new, |r| {
+            r.tracks.iter().map(|t| t.source.clone()).zip(r.dials.iter().cloned()).collect()
+        });
+        let mut state = self.shared.lock().unwrap();
+        state.buffering = self.recorder.is_some();
+        state.meters = meters;
+    }
+
+    fn run_buffer(&mut self, config: &Config, in_game: bool) {
+        if self.recorder.as_mut().is_some_and(|r| !r.is_alive()) {
+            let error = self.recorder.as_ref().map(|r| r.last_error()).unwrap_or_default();
+            // Whatever was recorded until the crash is still worth keeping.
+            self.finish_recording();
+            // A game still running is recorded again by the next recorder.
+            self.session = false;
+            // Dying at once (no such monitor, an encoder that stopped working) is tried less often.
+            let at_once = self.recorder.take().is_some_and(|r| r.age() < Duration::from_secs(10));
+            if at_once {
+                self.encoder = None;
+            }
+            log::error("recording interrupted", &error);
+            self.message(tf("Aufnahme unterbrochen: {0}", &[&error]));
+            self.retry_at = Instant::now() + Duration::from_secs(if at_once { 30 } else { 5 });
+        }
+        if self.writing.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        // Changed settings wait for a running recording instead of cutting it off.
+        if self.recording_from.is_none() && std::mem::take(&mut self.restart) {
+            self.recorder = None;
+        }
+        let wanted = in_game || !config.buffer_only_in_game || self.recording_from.is_some();
+        if !wanted {
+            self.recorder = None;
+        } else if self.recorder.is_none() && Instant::now() >= self.retry_at {
+            self.start_recorder(config);
+        }
+    }
+
+    fn start_recorder(&mut self, config: &Config) {
+        // Only a hardware encoder is remembered: a failed look (screen locked) is repeated next time.
+        self.encoder = self.encoder.or_else(recorder::screen_encoder);
+        let encoder = self.encoder.unwrap_or("libx264");
+        match Recorder::start(config, encoder, Video::Screen, &buffer_dir()) {
+            Ok(recorder) => self.recorder = Some(recorder),
+            Err(error) => {
+                log::error("ffmpeg did not start", &error);
+                self.message(tf("ffmpeg konnte nicht gestartet werden: {0}", &[&error]));
+                self.retry_at = Instant::now() + Duration::from_secs(30);
+            }
+        }
+    }
+
+    fn follow_session(&mut self, config: &Config, in_game: bool) {
+        if !config.record_sessions || (self.session && !in_game) {
+            if std::mem::take(&mut self.session) {
+                self.finish_recording();
+            }
+        } else if in_game && !self.session && self.recording_from.is_none() && self.recorder.is_some() {
+            self.toggle_recording();
+            self.session = self.recording_from.is_some();
+        } else if !in_game {
+            self.session = false;
+        }
+    }
+
+    fn tone(&self, tone: Tone) {
+        sounds::play(&self.config(), tone);
+    }
+
+    /// Writes a clip on its own thread: it waits for the current part and must not block the loop.
+    fn write(&self, saver: std::io::Result<Saver>, clip: bool) {
+        let label = if clip { t("Clip") } else { t("Aufnahme") };
+        let config = self.config();
+        let out = config.clips_dir.join(file_name(&self.game_name(), "mp4"));
+        let shared = self.shared.clone();
+        let writing = self.writing.clone();
+        writing.fetch_add(1, Ordering::SeqCst);
+        thread::spawn(move || {
+            let result = saver.map_err(|e| e.to_string()).and_then(|s| s.save(&out));
+            if result.is_ok() && config.storage_limit_gb > 0 {
+                let limit = u64::from(config.storage_limit_gb) << 30;
+                for path in media::over_limit(&media::list(&config.clips_dir), &config.favorites, limit) {
+                    win::recycle(&path);
+                }
+            }
+            writing.fetch_sub(1, Ordering::SeqCst);
+            // A recording has already sounded when it was stopped.
+            match &result {
+                Err(_) => sounds::play(&config, Tone::Error),
+                Ok(()) if clip => sounds::play(&config, Tone::Clip),
+                Ok(()) => {}
+            }
+            if let Err(error) = &result {
+                log::error("video not saved", error);
+            }
+            let mut state = shared.lock().unwrap();
+            if clip {
+                state.count(Kind::Clip, result.is_ok());
+            }
+            state.library_version += 1;
+            state.message = match result {
+                Ok(()) => tf("{0} gespeichert", &[&label]),
+                Err(error) => tf("{0} nicht gespeichert: {1}", &[&label, &error]),
+            };
+        });
+    }
+
+    fn save_clip(&mut self, seconds: Option<u32>) {
+        let mut config = self.config();
+        config.clip_seconds = seconds.unwrap_or(config.clip_seconds);
+        match &self.recorder {
+            Some(recorder) => self.write(recorder.saver(&config, None), true),
+            None => {
+                self.tone(Tone::Error);
+                self.shared.lock().unwrap().count(Kind::Clip, false);
+                self.message(t("Es läuft keine Aufnahme."));
+            }
+        }
+    }
+
+    fn finish_recording(&mut self) {
+        let Some(from) = self.recording_from.take() else { return };
+        let _ = std::fs::remove_file(marker());
+        self.shared.lock().unwrap().recording_since = None;
+        self.tone(Tone::RecordStop);
+        if let Some(recorder) = &self.recorder {
+            self.write(recorder.saver(&self.config(), Some(from)), false);
+        }
+    }
+
+    fn toggle_recording(&mut self) {
+        if self.recording_from.is_some() {
+            return self.finish_recording();
+        }
+        if self.recorder.is_none() {
+            self.retry_at = Instant::now();
+            self.start_recorder(&self.config());
+        }
+        if let Some(recorder) = &self.recorder {
+            let first = recorder.current_part();
+            self.recording_from = Some(first);
+            if let Err(error) = std::fs::write(marker(), first.to_string()) {
+                log::error("recording marker", &error);
+            }
+            let mut state = self.shared.lock().unwrap();
+            state.recording_since = Some(Instant::now());
+            state.buffering = true;
+            state.message = t("Aufnahme läuft.").into();
+            drop(state);
+            self.tone(Tone::RecordStart);
+        }
+    }
+
+    fn bookmark(&self) {
+        self.shared.lock().unwrap().count(Kind::Bookmark, self.recorder.is_some());
+        match &self.recorder {
+            Some(recorder) => {
+                recorder.bookmark();
+                self.tone(Tone::Bookmark);
+                self.message(t("Lesezeichen gesetzt."));
+            }
+            None => self.tone(Tone::Error),
+        }
+    }
+
+    fn screenshot(&self) {
+        let config = self.config();
+        let out = config.clips_dir.join(file_name(&self.game_name(), "png"));
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            let result = recorder::screenshot(config.monitor, &out);
+            if let Err(error) = &result {
+                log::error("screenshot", error);
+            }
+            sounds::play(&config, if result.is_ok() { Tone::Screenshot } else { Tone::Error });
+            let mut state = shared.lock().unwrap();
+            state.count(Kind::Screenshot, result.is_ok());
+            state.library_version += 1;
+            state.message = match result {
+                Ok(()) => t("Screenshot gespeichert").into(),
+                Err(error) => tf("Screenshot nicht gespeichert: {0}", &[&error]),
+            };
+        });
+    }
+
+    fn apply(&mut self, config: Config) {
+        if let Err(error) = config.save() {
+            log::error("settings not saved", &error);
+            self.message(tf("Einstellungen nicht gespeichert: {0}", &[&error]));
+        }
+        if let Some(recorder) = &self.recorder {
+            recorder.set_volumes(&config);
+        }
+        if needs_restart(&self.config(), &config) {
+            self.restart = true;
+            self.retry_at = Instant::now();
+        }
+        // The list of games may have changed.
+        self.scanned = None;
+        self.shared.lock().unwrap().config = config;
+    }
+
+    fn store(&mut self) {
+        if self.unsaved {
+            let playtime = self.shared.lock().unwrap().playtime.clone();
+            match playtime.save() {
+                Ok(()) => self.unsaved = false,
+                Err(error) => {
+                    log::error("playtime not saved", &error);
+                    self.message(tf("Spielzeit nicht gespeichert: {0}", &[&error]));
+                }
+            }
+        }
+        self.saved = Instant::now();
+        self.back_up();
+    }
+
+    fn back_up(&self) {
+        if self.config().playtime_backup
+            && let Err(error) = crate::playtime::back_up(false)
+        {
+            log::error("playtime backup not written", &error);
+        }
+    }
+
+    fn shut_down(&mut self) {
+        self.store();
+        if let Some(from) = self.recording_from.take()
+            && let Some(recorder) = &self.recorder
+        {
+            // On quit there is no time for a thread: write the recording before leaving.
+            let config = self.config();
+            let out = config.clips_dir.join(file_name(&self.game_name(), "mp4"));
+            let saved = recorder.saver(&config, Some(from)).map_err(|e| e.to_string()).and_then(|s| s.save(&out));
+            match saved {
+                Ok(()) => drop(std::fs::remove_file(marker())),
+                Err(error) => log::error("recording not saved on quit", &error),
+            }
+        }
+        // Clips still being written would be cut off by leaving.
+        while self.writing.load(Ordering::SeqCst) > 0 || recorder::Job::running() {
+            thread::sleep(Duration::from_millis(100));
+        }
+        self.recorder = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_keeps_the_recorder_running() {
+        let old = Config::default();
+        let mut new = old.clone();
+        new.tracks[0].volume = 30;
+        assert!(!needs_restart(&old, &new));
+        new.tracks[0].enabled = false;
+        assert!(needs_restart(&old, &new));
+    }
+    use crate::media;
+
+    /// What X and "Beenden" do: a running recording and a clip still being written must both survive.
+    #[test]
+    #[ignore = "records the screen; run alone"]
+    fn quitting_keeps_recording_and_clip() {
+        let base = std::env::temp_dir().join("clipcinder-quit");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // SAFETY: this test runs alone, so nothing else reads the environment meanwhile.
+        unsafe { std::env::set_var("APPDATA", &base) };
+        let config = Config {
+            tracks: vec![config::Track::new("Ton", Source::Desktop(None))],
+            clips_dir: base.join("clips"),
+            clip_seconds: 10,
+            bitrate_mbit: 8,
+            sounds: false,
+            ..Config::default()
+        };
+        let mut engine = Engine::new(Arc::new(Mutex::new(State { config: config.clone(), ..State::default() })));
+        engine.toggle_recording();
+        thread::sleep(Duration::from_secs(8));
+        engine.save_clip(None);
+        // Right away, while the clip is still being written.
+        engine.shut_down();
+        let videos = media::list(&config.clips_dir);
+        // Both files carry the same name if written within one second, so count what can be played.
+        let lengths: Vec<f64> = videos.iter().filter_map(|c| media::info(&c.path)).map(|i| i.seconds).collect();
+        assert_eq!(lengths.len(), 2, "{lengths:?}");
+        assert!(lengths.iter().all(|s| *s > 3.0), "{lengths:?}");
+    }
+
+    /// The real loop end to end, in a temporary profile so no running ClipCinder is touched.
+    #[test]
+    #[ignore = "records the screen; run alone"]
+    fn records_saves_and_counts_playtime() {
+        let base = std::env::temp_dir().join("clipcinder-engine");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // SAFETY: this test runs alone, so nothing else reads the environment meanwhile.
+        unsafe { std::env::set_var("APPDATA", &base) };
+        let found = std::process::Command::new("where").arg("ffplay").output().unwrap().stdout;
+        let ffplay = std::fs::canonicalize(String::from_utf8(found).unwrap().lines().next().unwrap().trim()).unwrap();
+        let ffplay = ffplay.display().to_string().trim_start_matches(r"\\?\").to_string();
+        let clips_dir = base.join("clips");
+        let config = Config {
+            tracks: vec![config::Track::new("Spiel", Source::Game)],
+            added_games: vec![ffplay.clone()],
+            clips_dir: clips_dir.clone(),
+            clip_seconds: 10,
+            bitrate_mbit: 8,
+            ..Config::default()
+        };
+        let (commands, shared) = start(config.clone());
+        let wait = |seconds| thread::sleep(Duration::from_secs(seconds));
+        let lengths = || {
+            media::list(&clips_dir).iter().filter_map(|c| media::info(&c.path)).map(|i| i.seconds).collect::<Vec<_>>()
+        };
+
+        // A manual recording without any game, stopped by hand.
+        wait(1);
+        commands.send(Command::ToggleRecording).unwrap();
+        wait(8);
+        commands.send(Command::ToggleRecording).unwrap();
+        wait(8);
+        let recorded = lengths();
+        println!("recording: {recorded:?} {}", shared.lock().unwrap().message);
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0] >= 7.0, "the end of the recording is missing");
+
+        // A game starts, a clip is saved and settings change at the same moment.
+        let mut game = std::process::Command::new(&ffplay)
+            .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-f", "lavfi", "anullsrc", "-t", "30"])
+            .spawn()
+            .unwrap();
+        wait(12);
+        commands.send(Command::SaveClip(None)).unwrap();
+        commands.send(Command::Apply(Box::new(Config { fps: 30, ..config }))).unwrap();
+        wait(8);
+        let _ = game.kill();
+        let _ = game.wait();
+        let both = lengths();
+        println!("clips: {both:?} {}", shared.lock().unwrap().message);
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().all(|&s| s >= 7.0));
+        let playtime = shared.lock().unwrap().playtime.clone();
+        assert!(playtime.games.values().any(|e| e.path.eq_ignore_ascii_case(&ffplay) && e.seconds >= 10));
+    }
+}

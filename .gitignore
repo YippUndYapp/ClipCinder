@@ -1,0 +1,10 @@
+/target
+/Vorschau
+/App
+/Gemini
+seal.key
+/streamdeck/target
+**/*.sdPlugin/*.exe
+/installer/ffmpeg
+/installer/dist
+/FUNKTIONEN.md

@@ -1,0 +1,23 @@
+[package]
+name = "clipcinder"
+version = "1.0.0"
+edition = "2024"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[dependencies]
+aes-gcm = "0.10"
+arboard = "3.7.0"
+eframe = "0.38.1"
+global-hotkey = "0.11.0"
+memmap2 = "0.9"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10"
+tray-icon = "0.29.0"
+wasapi = "0.29.0"
+windows-core = "0.101"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_SystemInformation", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_UI_Controls_Dialogs", "Win32_Globalization", "Win32_System_Pipes", "Win32_System_IO", "Wdk_System_SystemInformation", "Win32_System_WindowsProgramming"] }

@@ -1,0 +1,62 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ClipCinder</title>
+<style>
+  body { margin: 0; padding: 10px 12px; background: #2d2d2d; color: #9a9a9a; font: 12px "Segoe UI", sans-serif; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .label { width: 84px; text-align: right; }
+  .box { flex: 1; display: flex; align-items: center; gap: 8px; padding: 5px 8px; background: #3d3d3d; border-radius: 4px; color: #d8d8d8; }
+  .pill { padding: 1px 8px; border-radius: 4px; font-weight: 600; background: #555; }
+  .pill.on { background: #1d4d2b; color: #7ee29a; }
+  .pill.off { background: #5a1f1f; color: #ff9a92; }
+  button { padding: 5px 10px; background: #3d3d3d; color: #d8d8d8; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
+  button:focus-visible { outline: 2px solid #ff6b35; }
+  p { margin: 8px 0 0 94px; line-height: 1.4; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <span class="label">ClipCinder:</span>
+    <div class="box"><span id="where"></span><span id="state" class="pill" role="status">…</span></div>
+    <button id="open" hidden></button>
+  </div>
+  <p id="hint" hidden></p>
+<script>
+// Stream Deck calls this; the plugin then reports whether ClipCinder answers.
+const TEXTS = {
+  en: ['This PC', 'Connected', 'Not connected', 'Open', 'ClipCinder is not running. Open it, then the keys work.'],
+  de: ['Dieser PC', 'Verbunden', 'Nicht verbunden', 'Öffnen', 'ClipCinder läuft nicht. Öffne es, dann funktionieren die Tasten.'],
+  fr: ['Ce PC', 'Connecté', 'Non connecté', 'Ouvrir', 'ClipCinder n’est pas lancé. Ouvrez-le pour que les touches fonctionnent.'],
+  es: ['Este PC', 'Conectado', 'Sin conexión', 'Abrir', 'ClipCinder no está en marcha. Ábrelo para que las teclas funcionen.'],
+  ko: ['이 PC', '연결됨', '연결 안 됨', '열기', 'ClipCinder가 실행 중이 아닙니다. 실행하면 키가 작동합니다.'],
+  zh_CN: ['本机', '已连接', '未连接', '打开', 'ClipCinder 未运行。打开后按键即可使用。'],
+  zh_TW: ['本機', '已連線', '未連線', '開啟', 'ClipCinder 未執行。開啟後按鍵即可使用。'],
+};
+function connectElgatoStreamDeckSocket(port, uuid, register, info, actionInfo) {
+  const text = TEXTS[JSON.parse(info).application.language] || TEXTS.en;
+  const action = JSON.parse(actionInfo).action;
+  const $ = id => document.getElementById(id);
+  $('where').textContent = text[0];
+  $('open').textContent = text[3];
+  $('hint').textContent = text[4];
+  const socket = new WebSocket('ws://127.0.0.1:' + port);
+  const send = payload => socket.send(JSON.stringify({ event: 'sendToPlugin', action, context: uuid, payload }));
+  socket.onopen = () => {
+    socket.send(JSON.stringify({ event: register, uuid }));
+    send({ watch: true });
+  };
+  socket.onmessage = message => {
+    const data = JSON.parse(message.data);
+    if (data.event !== 'sendToPropertyInspector') return;
+    const on = data.payload.connected === true;
+    $('state').textContent = on ? text[1] : text[2];
+    $('state').className = 'pill ' + (on ? 'on' : 'off');
+    $('open').hidden = $('hint').hidden = on;
+  };
+  $('open').onclick = () => send({ open: true });
+}
+</script>
+</body>
+</html>

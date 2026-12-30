@@ -1,0 +1,24 @@
+{
+  "Description": "Steuere ClipCinder mit deinem Stream Deck: die letzten Momente als Clip speichern, Screenshots machen, lange Aufnahmen mit blinkendem rotem Licht und Laufzeit starten und stoppen, Lesezeichen setzen und ClipCinder öffnen. ClipCinder muss installiert sein; ein Haken zeigt, dass es geklappt hat.",
+  "Category": "ClipCinder",
+  "com.clipcinder.streamdeck.clip": {
+    "Name": "Clip",
+    "Tooltip": "Die letzten Momente als Clip speichern"
+  },
+  "com.clipcinder.streamdeck.screenshot": {
+    "Name": "Screenshot",
+    "Tooltip": "Einen Screenshot speichern"
+  },
+  "com.clipcinder.streamdeck.record": {
+    "Name": "Lange Aufnahme",
+    "Tooltip": "Aufnahme starten oder stoppen; zeigt ein rotes Licht und die Laufzeit"
+  },
+  "com.clipcinder.streamdeck.bookmark": {
+    "Name": "Lesezeichen",
+    "Tooltip": "Diesen Moment in der laufenden Aufnahme markieren"
+  },
+  "com.clipcinder.streamdeck.open": {
+    "Name": "ClipCinder öffnen",
+    "Tooltip": "Das ClipCinder-Fenster anzeigen"
+  }
+}

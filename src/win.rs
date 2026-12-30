@@ -1,0 +1,489 @@
+//! All direct Windows API calls live here.
+
+use crate::i18n::t;
+use std::ffi::c_void;
+use std::os::windows::io::AsRawHandle;
+use std::ptr::{null, null_mut};
+
+use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+use windows_sys::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, SYSTEMTIME};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, ReleaseDC,
+};
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteKeyValueW,
+    RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
+};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::Shell::{
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SHDefExtractIconW,
+    SHFILEOPSTRUCTW, SHFileOperationW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, FindWindowW, GetForegroundWindow, GetIconInfo, GetSystemMetrics, HICON, ICONINFO, IsWindowVisible,
+    SM_CMONITORS, SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow,
+};
+
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn narrow(buffer: &[u16]) -> String {
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..end])
+}
+
+pub struct Process {
+    pub pid: u32,
+    pub parent: u32,
+    /// File name only, e.g. `Discord.exe`.
+    pub exe: String,
+}
+
+/// One call into the kernel: a Toolhelp snapshot takes twice as long, and this runs all day.
+pub fn processes() -> Vec<Process> {
+    // `u64` keeps the entries aligned. The kernel says how much it needs when this is too small.
+    let mut buffer = vec![0u64; 1 << 17];
+    loop {
+        let mut needed = 0u32;
+        // SAFETY: the length passed matches the buffer.
+        let status = unsafe {
+            let size = (buffer.len() * 8) as u32;
+            NtQuerySystemInformation(SystemProcessInformation, buffer.as_mut_ptr().cast(), size, &mut needed)
+        };
+        match status {
+            0 => break,
+            STATUS_INFO_LENGTH_MISMATCH => buffer.resize(needed as usize / 8 + 4096, 0),
+            _ => return Vec::new(),
+        }
+    }
+    let mut list = Vec::new();
+    let mut at = buffer.as_ptr().cast::<u8>();
+    loop {
+        // SAFETY: the kernel filled a chain of entries inside `buffer`; each names the next by its offset,
+        // and a name points into the same buffer.
+        unsafe {
+            let entry = &*at.cast::<SYSTEM_PROCESS_INFORMATION>();
+            let name = &entry.ImageName;
+            let exe = match name.Buffer.is_null() {
+                true => String::new(),
+                false => String::from_utf16_lossy(std::slice::from_raw_parts(name.Buffer, name.Length as usize / 2)),
+            };
+            // `Reserved2` is the id of the process that started this one.
+            list.push(Process {
+                pid: entry.UniqueProcessId as usize as u32,
+                parent: entry.Reserved2 as usize as u32,
+                exe,
+            });
+            if entry.NextEntryOffset == 0 {
+                return list;
+            }
+            at = at.add(entry.NextEntryOffset as usize);
+        }
+    }
+}
+
+/// Full path of a running program. Uses the least privileged access, which anti-cheat tools permit.
+pub fn process_path(pid: u32) -> Option<String> {
+    let mut buffer = [0u16; 1024];
+    let mut length = buffer.len() as u32;
+    // SAFETY: `length` matches the buffer and the handle is closed again.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length);
+        CloseHandle(handle);
+        (ok != 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]))
+    }
+}
+
+/// The "File description" from an exe's version resource.
+pub fn file_description(path: &str) -> Option<String> {
+    let path = wide(path);
+    // SAFETY: every pointer returned by VerQueryValueW points into `data`, which outlives its use.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(path.as_ptr(), null_mut());
+        if size == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        if GetFileVersionInfoW(path.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let query = |key: &str| {
+            let key = wide(key);
+            let mut value: *mut c_void = null_mut();
+            let mut length = 0u32;
+            let ok = VerQueryValueW(data.as_ptr().cast(), key.as_ptr(), &mut value, &mut length);
+            (ok != 0 && length > 0).then_some((value.cast::<u16>(), length as usize))
+        };
+        let (translation, _) = query("\\VarFileInfo\\Translation")?;
+        let (language, codepage) = (*translation, *translation.add(1));
+        let (text, length) = query(&format!("\\StringFileInfo\\{language:04x}{codepage:04x}\\FileDescription"))?;
+        let name = narrow(std::slice::from_raw_parts(text, length)).trim().to_string();
+        (!name.is_empty()).then_some(name)
+    }
+}
+
+/// An entry of "Apps & features".
+pub struct Program {
+    pub name: String,
+    pub folder: String,
+    pub publisher: String,
+}
+
+/// What installers have registered, with a known folder.
+pub fn installed_programs() -> Vec<Program> {
+    const UNINSTALL: &str = "Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    let places = [
+        (HKEY_LOCAL_MACHINE, format!("SOFTWARE\\{UNINSTALL}")),
+        (HKEY_LOCAL_MACHINE, format!("SOFTWARE\\WOW6432Node\\{UNINSTALL}")),
+        (HKEY_CURRENT_USER, format!("Software\\{UNINSTALL}")),
+    ];
+    let mut programs = Vec::new();
+    for (root, path) in places {
+        for_each_subkey(root, &path, |key, name| {
+            let value = |value: &str| read_string(key, name, value);
+            if let (Some(display), Some(folder)) = (value("DisplayName"), value("InstallLocation")) {
+                let publisher = value("Publisher").unwrap_or_default();
+                programs.push(Program { name: display, folder, publisher });
+            }
+        });
+    }
+    programs
+}
+
+/// Calls `found` with the open key and each name directly below `path`.
+fn for_each_subkey(root: HKEY, path: &str, mut found: impl FnMut(HKEY, &[u16])) {
+    let path = wide(path);
+    // SAFETY: buffer lengths are passed with each call and the key is closed again.
+    unsafe {
+        let mut key: HKEY = null_mut();
+        if RegOpenKeyExW(root, path.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return;
+        }
+        for index in 0.. {
+            let mut name = [0u16; 256];
+            let mut length = name.len() as u32;
+            if RegEnumKeyExW(key, index, name.as_mut_ptr(), &mut length, null(), null_mut(), null_mut(), null_mut())
+                != 0
+            {
+                break;
+            }
+            found(key, &name);
+        }
+        RegCloseKey(key);
+    }
+}
+
+fn read_string(key: HKEY, below: &[u16], value: &str) -> Option<String> {
+    let value = wide(value);
+    let mut data = [0u16; 1024];
+    let mut bytes = size_of_val(&data) as u32;
+    // SAFETY: `below` and `value` are terminated strings, `bytes` is the size of `data`.
+    let code = unsafe {
+        let buffer = data.as_mut_ptr().cast();
+        RegGetValueW(key, below.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, null_mut(), buffer, &mut bytes)
+    };
+    (code == 0).then(|| narrow(&data)).filter(|text| !text.is_empty())
+}
+
+/// Exe paths Windows itself has recognised as games (the Game Bar's list).
+pub fn windows_game_list() -> Vec<String> {
+    let mut paths = Vec::new();
+    for_each_subkey(HKEY_CURRENT_USER, "System\\GameConfigStore\\Children", |key, name| {
+        paths.extend(read_string(key, name, "MatchedExeFullPath"));
+    });
+    paths
+}
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+pub fn autostart_enabled() -> bool {
+    let (key, name) = (wide(RUN_KEY), wide("ClipCinder"));
+    // SAFETY: only asks whether the value exists.
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, null_mut(), null_mut(), null_mut())
+            == 0
+    }
+}
+
+pub fn set_autostart(enabled: bool) {
+    let (key, name) = (wide(RUN_KEY), wide("ClipCinder"));
+    // SAFETY: the data pointer and byte count describe `command`.
+    unsafe {
+        if !enabled {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+        } else if let Ok(exe) = std::env::current_exe() {
+            let command = wide(&format!("\"{}\" --tray", exe.display()));
+            let bytes = size_of_val(command.as_slice()) as u32;
+            RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, command.as_ptr().cast(), bytes);
+        }
+    }
+}
+
+/// Year, month, day, hour, minute, second in local time.
+pub fn local_time() -> (u16, u16, u16, u16, u16, u16) {
+    // SAFETY: GetLocalTime only fills the struct.
+    let t = unsafe {
+        let mut t: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    (t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+/// `2026-12-30 21:14:05`, local time.
+pub fn now() -> String {
+    let (year, month, day, hour, minute, second) = local_time();
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+/// Calls `report` with the code and place when Windows is about to end the program for a fault.
+pub fn on_hard_crash(report: fn(u32, usize)) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
+    static REPORT: std::sync::OnceLock<fn(u32, usize)> = std::sync::OnceLock::new();
+    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: Windows hands over a valid record for the duration of the call.
+        if let (Some(report), Some(record)) =
+            (REPORT.get(), unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) })
+        {
+            report(record.ExceptionCode as u32, record.ExceptionAddress as usize);
+        }
+        // Go on to Windows' own handling.
+        0
+    }
+    if REPORT.set(report).is_ok() {
+        // SAFETY: the filter lives as long as the program.
+        unsafe { SetUnhandledExceptionFilter(Some(filter)) };
+    }
+}
+
+/// Ties a child process to this one, so it cannot outlive a crash of ClipCinder.
+pub fn kill_with_parent(child: &std::process::Child) {
+    use std::sync::OnceLock;
+    static JOB: OnceLock<usize> = OnceLock::new();
+    // SAFETY: the job handle is created once and intentionally kept until the process ends.
+    unsafe {
+        let job = *JOB.get_or_init(|| {
+            let job = CreateJobObjectW(null(), null());
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            );
+            job as usize
+        });
+        AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
+    }
+}
+
+/// `false` if ClipCinder is already running; two instances would count playtime twice.
+pub fn claim_single_instance() -> bool {
+    let name = wide("Local\\ClipCinder.SingleInstance");
+    // SAFETY: the mutex handle is kept open for the life of the process on purpose.
+    unsafe {
+        CreateMutexW(null(), 0, name.as_ptr());
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+/// Shows or hides the main window from any thread. A hidden egui window does not repaint,
+/// so this cannot go through egui.
+pub fn set_window_visible(visible: bool) {
+    let window = main_window();
+    // SAFETY: a null window handle is checked before use.
+    unsafe {
+        if window.is_null() {
+            return;
+        }
+        ShowWindow(window, if visible { SW_RESTORE } else { SW_HIDE });
+        if visible {
+            SetForegroundWindow(window);
+        }
+    }
+}
+
+fn main_window() -> windows_sys::Win32::Foundation::HWND {
+    // The class is winit's, so a folder window that is also called "ClipCinder" is not hit.
+    let (class, title) = (wide("Window Class"), wide("ClipCinder"));
+    // SAFETY: both strings end in zero and outlive the call.
+    unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) }
+}
+
+pub fn monitor_count() -> u32 {
+    // SAFETY: takes a constant.
+    unsafe { GetSystemMetrics(SM_CMONITORS) }.max(1) as u32
+}
+
+/// The window the user is looking at; only good for noticing that it changed.
+pub fn front_window() -> usize {
+    // SAFETY: takes no arguments.
+    unsafe { GetForegroundWindow() as usize }
+}
+
+/// `true` while the main window is on screen or minimised.
+pub fn window_visible() -> bool {
+    let window = main_window();
+    // SAFETY: a null window handle is checked before use.
+    !window.is_null() && unsafe { IsWindowVisible(window) != 0 }
+}
+
+/// Moves a file to the recycle bin, so a wrong click can be undone.
+pub fn recycle(path: &std::path::Path) -> bool {
+    // The list of paths ends with a second zero.
+    let mut from = wide(&path.display().to_string());
+    from.push(0);
+    // SAFETY: `operation` only points at `from`, which outlives the call.
+    unsafe {
+        let mut operation: SHFILEOPSTRUCTW = std::mem::zeroed();
+        operation.wFunc = FO_DELETE;
+        operation.pFrom = from.as_ptr();
+        operation.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+            // Ask before deleting for good what does not fit into the bin.
+            | FOF_WANTNUKEWARNING) as u16;
+        SHFileOperationW(&mut operation) == 0 && operation.fAnyOperationsAborted == 0
+    }
+}
+
+/// Opens a file or folder with whatever Windows uses for it.
+pub fn open(path: &std::path::Path) {
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+/// Shows a file selected in Explorer.
+pub fn reveal(path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    // Explorer parses its own command line, so the quoting has to be exact.
+    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+}
+
+/// Plays a wave file held in memory, as feedback while a game covers the screen.
+/// Windows' and the program's volume are never touched.
+pub fn play_wave(wave: Vec<u8>) {
+    // Synchronous on its own thread, which keeps the bytes alive exactly as long as they are read.
+    std::thread::spawn(move || {
+        // SAFETY: with SND_MEMORY the pointer is the file itself, and `wave` outlives the call.
+        unsafe { PlaySoundW(wave.as_ptr().cast(), null_mut(), SND_MEMORY | SND_SYNC | SND_NODEFAULT) };
+    });
+}
+
+/// Where Steam is installed.
+pub fn steam_path() -> Option<String> {
+    let (key, name) = (wide("Software\\Valve\\Steam"), wide("SteamPath"));
+    let mut data = [0u16; 512];
+    let mut bytes = size_of_val(&data) as u32;
+    // SAFETY: `bytes` is the size of `data`.
+    let found = unsafe {
+        let out = data.as_mut_ptr().cast();
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, null_mut(), out, &mut bytes)
+    };
+    (found == 0).then(|| narrow(&data))
+}
+
+/// The program's large icon as side length and RGBA.
+pub fn exe_icon(path: &str) -> Option<(usize, Vec<u8>)> {
+    if path.is_empty() {
+        return None;
+    }
+    let path = wide(path);
+    // SAFETY: every handle is released again; `pixels` holds side × side 32 bit pixels as described by `info`.
+    unsafe {
+        let mut icon: HICON = null_mut();
+        if SHDefExtractIconW(path.as_ptr(), 0, 0, &mut icon, null_mut(), 256) != 0 || icon.is_null() {
+            return None;
+        }
+        let mut parts: ICONINFO = std::mem::zeroed();
+        let got = GetIconInfo(icon, &mut parts) != 0;
+        DestroyIcon(icon);
+        if !got {
+            return None;
+        }
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        let screen = GetDC(null_mut());
+        GetDIBits(screen, parts.hbmColor, 0, 0, null_mut(), &mut info, DIB_RGB_COLORS);
+        let side = info.bmiHeader.biWidth;
+        let mut pixels = Vec::new();
+        if (1..=256).contains(&side) && info.bmiHeader.biHeight == side {
+            // Negative height: first row on top.
+            info.bmiHeader.biHeight = -side;
+            (info.bmiHeader.biPlanes, info.bmiHeader.biBitCount, info.bmiHeader.biCompression) = (1, 32, BI_RGB);
+            pixels = vec![0u8; side as usize * side as usize * 4];
+            let out = pixels.as_mut_ptr().cast();
+            if GetDIBits(screen, parts.hbmColor, 0, side as u32, out, &mut info, DIB_RGB_COLORS) == 0 {
+                pixels.clear();
+            }
+        }
+        ReleaseDC(null_mut(), screen);
+        DeleteObject(parts.hbmColor);
+        DeleteObject(parts.hbmMask);
+        if pixels.is_empty() {
+            return None;
+        }
+        let opaque_missing = pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+            if opaque_missing {
+                pixel[3] = 255;
+            }
+        }
+        Some((side as usize, pixels))
+    }
+}
+
+/// Windows' own dialog for choosing a picture; blocks until it is closed.
+pub fn pick_program() -> Option<String> {
+    pick_file(t("Programm"), "*.exe")
+}
+
+pub fn pick_picture() -> Option<String> {
+    pick_file(t("Bilder"), "*.png;*.jpg;*.jpeg;*.webp")
+}
+
+pub fn pick_gif() -> Option<String> {
+    pick_file("GIF", "*.gif")
+}
+
+fn pick_file(label: &str, pattern: &str) -> Option<String> {
+    let filter: Vec<u16> = format!("{label}\0{pattern}\0\0").encode_utf16().collect();
+    let mut file = [0u16; 1024];
+    // SAFETY: the buffers outlive the call and their lengths are passed along.
+    let chosen = unsafe {
+        let mut dialog: OPENFILENAMEW = std::mem::zeroed();
+        dialog.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+        dialog.lpstrFilter = filter.as_ptr();
+        dialog.lpstrFile = file.as_mut_ptr();
+        dialog.nMaxFile = file.len() as u32;
+        dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        GetOpenFileNameW(&mut dialog) != 0
+    };
+    chosen.then(|| narrow(&file))
+}
+
+/// Language of Windows' own menus and dialogs, as its numeric id.
+pub fn ui_language() -> u16 {
+    // SAFETY: takes no arguments and only reads a setting.
+    unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() }
+}

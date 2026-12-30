@@ -1,0 +1,24 @@
+{
+  "Description": "Controla ClipCinder desde tu Stream Deck: guarda los últimos momentos como clip, haz capturas, inicia y detén grabaciones largas con luz roja parpadeante y tiempo, pon marcadores y abre ClipCinder. ClipCinder debe estar instalado; una marca confirma que ha funcionado.",
+  "Category": "ClipCinder",
+  "com.clipcinder.streamdeck.clip": {
+    "Name": "Clip",
+    "Tooltip": "Guardar los últimos momentos como clip"
+  },
+  "com.clipcinder.streamdeck.screenshot": {
+    "Name": "Captura de pantalla",
+    "Tooltip": "Guardar una captura de pantalla"
+  },
+  "com.clipcinder.streamdeck.record": {
+    "Name": "Grabación larga",
+    "Tooltip": "Iniciar o detener una grabación; muestra una luz roja y el tiempo"
+  },
+  "com.clipcinder.streamdeck.bookmark": {
+    "Name": "Marcador",
+    "Tooltip": "Marcar este momento en la grabación en curso"
+  },
+  "com.clipcinder.streamdeck.open": {
+    "Name": "Abrir ClipCinder",
+    "Tooltip": "Mostrar la ventana de ClipCinder"
+  }
+}

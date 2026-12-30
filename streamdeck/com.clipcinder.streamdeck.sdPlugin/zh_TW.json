@@ -1,0 +1,24 @@
+{
+  "Description": "用 Stream Deck 控制 ClipCinder：將剛才的畫面儲存為片段、截圖、開始與停止長時間錄影（紅燈閃爍並顯示時間）、加入書籤、開啟 ClipCinder。需要已安裝 ClipCinder；出現勾號表示操作成功。",
+  "Category": "ClipCinder",
+  "com.clipcinder.streamdeck.clip": {
+    "Name": "剪輯",
+    "Tooltip": "將剛才的畫面儲存為片段"
+  },
+  "com.clipcinder.streamdeck.screenshot": {
+    "Name": "截圖",
+    "Tooltip": "儲存截圖"
+  },
+  "com.clipcinder.streamdeck.record": {
+    "Name": "長時間錄影",
+    "Tooltip": "開始或停止錄影；顯示紅燈和錄影時間"
+  },
+  "com.clipcinder.streamdeck.bookmark": {
+    "Name": "書籤",
+    "Tooltip": "在目前的錄影中標記此刻"
+  },
+  "com.clipcinder.streamdeck.open": {
+    "Name": "開啟 ClipCinder",
+    "Tooltip": "顯示 ClipCinder 視窗"
+  }
+}

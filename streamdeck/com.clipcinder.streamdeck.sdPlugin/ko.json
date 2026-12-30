@@ -1,0 +1,24 @@
+{
+  "Description": "Stream Deck으로 ClipCinder를 조작하세요. 방금 지나간 순간을 클립으로 저장하고, 스크린샷을 찍고, 깜박이는 빨간 표시등과 녹화 시간이 보이는 긴 녹화를 시작하거나 중지하고, 북마크를 남기고, ClipCinder를 열 수 있습니다. ClipCinder가 설치되어 있어야 하며 체크 표시는 성공을 뜻합니다.",
+  "Category": "ClipCinder",
+  "com.clipcinder.streamdeck.clip": {
+    "Name": "클립",
+    "Tooltip": "방금 지나간 순간을 클립으로 저장"
+  },
+  "com.clipcinder.streamdeck.screenshot": {
+    "Name": "스크린샷",
+    "Tooltip": "스크린샷 저장"
+  },
+  "com.clipcinder.streamdeck.record": {
+    "Name": "긴 녹화",
+    "Tooltip": "녹화를 시작하거나 중지합니다. 빨간 표시등과 녹화 시간이 보입니다"
+  },
+  "com.clipcinder.streamdeck.bookmark": {
+    "Name": "북마크",
+    "Tooltip": "진행 중인 녹화에 이 순간을 표시"
+  },
+  "com.clipcinder.streamdeck.open": {
+    "Name": "ClipCinder 열기",
+    "Tooltip": "ClipCinder 창 표시"
+  }
+}

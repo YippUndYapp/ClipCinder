@@ -1,0 +1,24 @@
+{
+  "Description": "Pilotez ClipCinder depuis votre Stream Deck : enregistrez les derniers instants en clip, faites des captures d’écran, démarrez et arrêtez de longs enregistrements avec voyant rouge clignotant et durée, posez des marque-pages et ouvrez ClipCinder. ClipCinder doit être installé ; une coche confirme la réussite.",
+  "Category": "ClipCinder",
+  "com.clipcinder.streamdeck.clip": {
+    "Name": "Clip",
+    "Tooltip": "Enregistrer les derniers instants dans un clip"
+  },
+  "com.clipcinder.streamdeck.screenshot": {
+    "Name": "Capture d’écran",
+    "Tooltip": "Enregistrer une capture d’écran"
+  },
+  "com.clipcinder.streamdeck.record": {
+    "Name": "Enregistrement long",
+    "Tooltip": "Démarrer ou arrêter un enregistrement ; affiche un voyant rouge et la durée"
+  },
+  "com.clipcinder.streamdeck.bookmark": {
+    "Name": "Marque-page",
+    "Tooltip": "Marquer cet instant dans l’enregistrement en cours"
+  },
+  "com.clipcinder.streamdeck.open": {
+    "Name": "Ouvrir ClipCinder",
+    "Tooltip": "Afficher la fenêtre de ClipCinder"
+  }
+}

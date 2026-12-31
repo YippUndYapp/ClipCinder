@@ -4,16 +4,52 @@ use crate::i18n::t;
 use std::ops::RangeInclusive;
 use std::str::FromStr;
 
-use eframe::egui::{self, Color32, Key, Rect, Sense, Stroke, StrokeKind, emath::Numeric};
+use eframe::egui::{self, Color32, Key, Rect, Sense, Stroke, emath::Numeric};
 use global_hotkey::hotkey::HotKey;
 
 use super::theme;
 
 /// A 4 px line with a round knob. Arrow keys move it, with Shift ten times as far.
-pub fn slider<N: Numeric>(ui: &mut egui::Ui, value: &mut N, range: RangeInclusive<N>, width: f32) -> egui::Response {
-    let (area, mut response) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::click_and_drag());
+/// `name` is what a screen reader says.
+pub fn slider<N: Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut N,
+    range: RangeInclusive<N>,
+    width: f32,
+    name: &str,
+) -> egui::Response {
+    sized_slider(ui, value, range, egui::vec2(width, 18.0), (4.0, 6.0, theme::TRACK), name)
+}
+
+/// A slim one for the timeline: the whole of `size` takes the mouse, a double click goes to 100.
+pub fn thin_slider(
+    ui: &mut egui::Ui,
+    value: &mut u32,
+    range: RangeInclusive<u32>,
+    size: egui::Vec2,
+    name: &str,
+) -> egui::Response {
+    let mut response = sized_slider(ui, value, range, size, (2.0, 5.0, theme::TRACK), name);
+    if response.double_clicked() {
+        *value = 100;
+        response.mark_changed();
+    }
+    response
+}
+
+/// `look` is the height of the rail, the radius of the knob and the colour of the empty part.
+fn sized_slider<N: Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut N,
+    range: RangeInclusive<N>,
+    size: egui::Vec2,
+    look: (f32, f32, Color32),
+    name: &str,
+) -> egui::Response {
+    let (area, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let (height, radius, empty) = look;
     let (low, high) = (range.start().to_f64(), range.end().to_f64());
-    let rail = Rect::from_center_size(area.center(), egui::vec2(width - 14.0, 4.0));
+    let rail = Rect::from_center_size(area.center(), egui::vec2(size.x - 14.0, height));
     let old = value.to_f64();
     let mut new = old;
     // A click also hands over the arrow keys.
@@ -40,16 +76,16 @@ pub fn slider<N: Numeric>(ui: &mut egui::Ui, value: &mut N, range: RangeInclusiv
         *value = N::from_f64(new);
         response.mark_changed();
     }
-    response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), new, ""));
+    response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), new, name));
 
     let at = rail.left() + rail.width() * ((new - low) / (high - low).max(1.0)) as f32;
     let enabled = ui.is_enabled();
     let (filled, knob) = if enabled { (theme::TEXT, Color32::WHITE) } else { (theme::LINE, theme::MUTED) };
     let painter = ui.painter();
-    painter.rect_filled(rail, 2, theme::LINE);
+    painter.rect_filled(rail, 2, empty);
     painter.rect_filled(Rect::from_min_max(rail.min, egui::pos2(at, rail.bottom())), 2, filled);
     let lit = response.hovered() || response.dragged() || response.has_focus();
-    painter.circle_filled(egui::pos2(at, rail.center().y), if lit { 7.5 } else { 6.0 }, knob);
+    painter.circle_filled(egui::pos2(at, rail.center().y), if lit { radius + 1.5 } else { radius }, knob);
     response
 }
 
@@ -62,11 +98,8 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, name: &str) -> egui::Response {
     }
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, name));
     let painter = ui.painter();
-    let (track, knob) = if *on { (Color32::WHITE, theme::CARD) } else { (Color32::from_rgb(78, 78, 78), theme::MUTED) };
+    let (track, knob) = if *on { (Color32::WHITE, theme::CARD) } else { (theme::TRACK, Color32::WHITE) };
     painter.rect_filled(rect, 10, track);
-    if response.has_focus() {
-        painter.rect_stroke(rect.expand(2.0), 12, Stroke::new(1.0, theme::ACCENT), StrokeKind::Outside);
-    }
     let x = if *on { rect.right() - 10.0 } else { rect.left() + 10.0 };
     painter.circle_filled(egui::pos2(x, rect.center().y), 7.0, knob);
     response
@@ -129,7 +162,10 @@ fn held_only(key: Key) -> bool {
 }
 
 fn combination(key: Key, modifiers: egui::Modifiers) -> Option<String> {
-    if held_only(key) {
+    // Keys that move around a window or press buttons stay what they are without a modifier.
+    use Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Enter, Space, Tab};
+    let steers = matches!(key, Tab | Enter | Space | ArrowUp | ArrowDown | ArrowLeft | ArrowRight);
+    if held_only(key) || (steers && modifiers.is_none()) {
         return None;
     }
     let name = match format!("{key:?}") {
@@ -146,8 +182,14 @@ fn combination(key: Key, modifiers: egui::Modifiers) -> Option<String> {
     HotKey::from_str(&text).ok().map(|_| text)
 }
 
-/// Click, then press the keys. Esc keeps the old ones, Delete removes the hotkey.
-pub fn key_field(ui: &mut egui::Ui, name: impl std::hash::Hash + std::fmt::Debug, hotkey: &mut String) {
+/// Click, then press the keys. Esc or Tab keeps the old ones, Delete removes the hotkey.
+/// `action` is what a screen reader says the keys are for.
+pub fn key_field(
+    ui: &mut egui::Ui,
+    name: impl std::hash::Hash + std::fmt::Debug,
+    hotkey: &mut String,
+    action: &str,
+) {
     let id = ui.make_persistent_id(name);
     let waiting = ui.data(|d| d.get_temp::<egui::Id>(capturing())) == Some(id);
     let text = match () {
@@ -155,11 +197,13 @@ pub fn key_field(ui: &mut egui::Ui, name: impl std::hash::Hash + std::fmt::Debug
         _ if hotkey.is_empty() => t("Keine"),
         _ => hotkey.as_str(),
     };
+    let spoken = format!("{action}: {text}");
     let button = egui::Button::new(egui::RichText::new(text).color(theme::TEXT))
         .fill(theme::INPUT)
         .stroke(Stroke::new(1.0, if waiting { theme::ACCENT } else { theme::LINE }))
         .min_size(egui::vec2(120.0, theme::CONTROL));
     let response = ui.add(button);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &spoken));
     if response.clicked() && !waiting {
         ui.data_mut(|d| d.insert_temp(capturing(), id));
         return;
@@ -177,7 +221,8 @@ pub fn key_field(ui: &mut egui::Ui, name: impl std::hash::Hash + std::fmt::Debug
         found
     });
     let done = match pressed {
-        Some((Key::Escape, _)) => true,
+        // Tab has already moved the focus on.
+        Some((Key::Escape | Key::Tab, _)) => true,
         Some((Key::Delete | Key::Backspace, modifiers)) if modifiers.is_none() => {
             hotkey.clear();
             true
@@ -201,5 +246,8 @@ mod tests {
         assert_eq!(combination(Key::Num5, egui::Modifiers::NONE).as_deref(), Some("5"));
         assert_eq!(combination(Key::K, alt).as_deref(), Some("Alt+K"));
         assert_eq!(combination(Key::AltLeft, alt), None);
+        assert_eq!(combination(Key::Space, egui::Modifiers::NONE), None);
+        assert_eq!(combination(Key::Enter, egui::Modifiers::NONE), None);
+        assert_eq!(combination(Key::Space, alt).as_deref(), Some("Alt+Space"));
     }
 }

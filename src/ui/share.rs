@@ -80,6 +80,11 @@ fn message(shared: &Shared, text: impl Into<String>) {
     shared.lock().unwrap().message = text.into();
 }
 
+/// Stays on screen until it is closed.
+fn failed(shared: &Shared, text: impl Into<String>) {
+    shared.lock().unwrap().failure = text.into();
+}
+
 fn copy_file(path: &Path) -> Result<(), arboard::Error> {
     arboard::Clipboard::new()?.set().file_list(&[path])
 }
@@ -116,7 +121,7 @@ impl Share {
                 }
                 Err(error) => {
                     crate::log::error("gif link", &error);
-                    message(shared, t("Dieser Link führt zu keinem GIF."));
+                    failed(shared, t("Dieser Link führt zu keinem GIF."));
                 }
             }
             self.fetching = None;
@@ -127,11 +132,11 @@ impl Share {
             match result {
                 Err(error) => {
                     crate::log::error("gif", &error);
-                    message(shared, tf("GIF nicht erstellt: {0}", &[&error]));
+                    failed(shared, tf("GIF nicht erstellt: {0}", &[&error]));
                 }
                 Ok(path) if *copy => match copy_file(&path) {
                     Ok(()) => message(shared, t("GIF kopiert. Mit Strg+V einfügen.")),
-                    Err(error) => message(shared, tf("Bild nicht kopiert: {0}", &[&error])),
+                    Err(error) => failed(shared, tf("Bild nicht kopiert: {0}", &[&error])),
                 },
                 Ok(path) => {
                     win::reveal(&path);
@@ -181,7 +186,7 @@ impl Share {
                 }
                 Err(error) => {
                     crate::log::error("share picture", &error);
-                    message(shared, tf("Bild nicht kopiert: {0}", &[&error]));
+                    failed(shared, tf("Bild nicht kopiert: {0}", &[&error]));
                 }
             }
             self.made = Some(wanted);
@@ -293,7 +298,30 @@ impl Share {
         let id = ui.scope_id().with("sticker");
 
         // In the middle it moves.
-        let body = ui.interact(screen(place), id, egui::Sense::drag());
+        let body = ui.interact(screen(place), id, egui::Sense::click_and_drag());
+        body.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t("GIF verschieben")));
+        if body.clicked() {
+            body.request_focus();
+        }
+        // Without a mouse: the arrows move it, with Shift they resize it.
+        if body.has_focus() {
+            let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+            ui.memory_mut(|m| m.set_focus_lock_filter(body.id, filter));
+            let (step, shift) = ui.input(|i| {
+                use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+                let axis = |less, more| f32::from(i8::from(i.key_pressed(more)) - i8::from(i.key_pressed(less)));
+                (vec2(axis(ArrowLeft, ArrowRight), axis(ArrowUp, ArrowDown)) * 12.0, i.modifiers.shift)
+            });
+            if step != egui::Vec2::ZERO {
+                let side = place.width().max(place.height());
+                let (at, side) = match shift {
+                    true => (place.min, side + step.x - step.y),
+                    false => (place.min + step, side),
+                };
+                design.gif_at = Some([at.x, at.y, side]);
+                now = card::sticker_place(design, single, &self.taken, natural);
+            }
+        }
         if body.drag_started() {
             self.grab = body.interact_pointer_pos().map(|p| p - screen(place).min);
         }
@@ -316,7 +344,7 @@ impl Share {
         for (i, (corner, way)) in corners.into_iter().enumerate() {
             let hit = egui::Rect::from_center_size(
                 screen(egui::Rect::from_min_size(corner, egui::Vec2::ZERO)).min,
-                egui::Vec2::splat(18.0),
+                egui::Vec2::splat(24.0),
             );
             let handle = ui.interact(hit, id.with(i), egui::Sense::drag());
             if handle.drag_started() {
@@ -367,7 +395,7 @@ impl Share {
             } else if let Some((image, _)) = &self.picture {
                 match copy_image(image) {
                     Ok(()) => message(shared, t("Bild kopiert. Mit Strg+V einfügen.")),
-                    Err(error) => message(shared, tf("Bild nicht kopiert: {0}", &[&error])),
+                    Err(error) => failed(shared, tf("Bild nicht kopiert: {0}", &[&error])),
                 }
             }
         }
@@ -380,7 +408,7 @@ impl Share {
                         win::reveal(&path);
                         message(shared, t("Gespeichert."));
                     }
-                    Err(error) => message(shared, tf("Bild nicht kopiert: {0}", &[&error])),
+                    Err(error) => failed(shared, tf("Bild nicht kopiert: {0}", &[&error])),
                 }
             }
         }
@@ -446,7 +474,7 @@ impl Share {
                     ui.selectable_value(&mut design.font, name.to_string(), name);
                 }
             });
-        row(ui, t("Schriftgröße"), |ui| widgets::slider(ui, &mut design.text_scale, 80..=130, 130.0));
+        row(ui, t("Schriftgröße"), |ui| widgets::slider(ui, &mut design.text_scale, 80..=130, 130.0, t("Schriftgröße")));
         row(ui, t("Zentriert"), |ui| widgets::switch(ui, &mut design.centered, t("Zentriert")));
         ui.label(theme::headline(t("Farben"), 13.0));
         row(ui, t("Hintergrund"), |ui| ui.color_edit_button_srgb(&mut design.background));
@@ -456,11 +484,11 @@ impl Share {
         }
         row(ui, t("Text"), |ui| ui.color_edit_button_srgb(&mut design.text));
         row(ui, t("Akzent"), |ui| ui.color_edit_button_srgb(&mut design.accent));
-        row(ui, t("Ecken"), |ui| widgets::slider(ui, &mut design.corner, 0..=40, 130.0));
+        row(ui, t("Ecken"), |ui| widgets::slider(ui, &mut design.corner, 0..=40, 130.0, t("Ecken")));
         if single {
             let mut soften = design.soften.unwrap_or(options.default_blur);
             row(ui, t("Banner-Unschärfe"), |ui| {
-                let slider = widgets::slider(ui, &mut soften, 0..=100, 130.0);
+                let slider = widgets::slider(ui, &mut soften, 0..=100, 130.0, t("Banner-Unschärfe"));
                 if slider.changed() {
                     design.soften = Some(soften);
                 }
@@ -545,6 +573,10 @@ impl Share {
                 theme::muted(t("GIF mit der Maus verschieben, an den Ecken größer oder kleiner ziehen.")).size(12.0),
             );
             ui.label(
+                theme::muted(t("Ohne Maus: GIF mit Tab anwählen, Pfeile verschieben, Umschalt und Pfeile ändern die Größe."))
+                    .size(12.0),
+            );
+            ui.label(
                 theme::muted(t("Das GIF bewegt sich in der gespeicherten Datei. Sie bleibt unter 10 MB für Discord."))
                     .size(12.0),
             );
@@ -555,8 +587,11 @@ impl Share {
 /// A label on the left, its control on the right.
 fn row(ui: &mut egui::Ui, label: &str, control: impl FnOnce(&mut egui::Ui) -> egui::Response) {
     ui.horizontal(|ui| {
-        ui.label(label);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+        let label = ui.label(label).id;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // The text beside it names the control for a screen reader.
+            control(ui).labelled_by(label);
+        });
     });
 }
 

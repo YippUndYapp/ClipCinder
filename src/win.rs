@@ -597,3 +597,159 @@ pub fn ui_language() -> u16 {
     // SAFETY: takes no arguments and only reads a setting.
     unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() }
 }
+
+/// A few words over the running game, gone after two seconds. The window takes neither focus nor
+/// clicks, and no recording sees it.
+pub fn flash(text: &str) {
+    let text = wide(text);
+    std::thread::spawn(move || show_notice(&text));
+}
+
+const NOTICE_CLASS: &[u16] = &[b'C' as u16, b'C' as u16, b'N' as u16, 0];
+
+fn show_notice(text: &[u16]) {
+    use windows_sys::Win32::Graphics::Gdi as gdi;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    // SAFETY: the class name and the text end in zero and outlive the calls; every handle made here
+    // is released here.
+    unsafe {
+        let class = wm::WNDCLASSW {
+            lpfnWndProc: Some(notice_events),
+            lpszClassName: NOTICE_CLASS.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        // Fails from the second time on, which is fine.
+        wm::RegisterClassW(&class);
+        let screen = gdi::GetDC(std::ptr::null_mut());
+        let dpi = gdi::GetDeviceCaps(screen, gdi::LOGPIXELSX as i32).max(96);
+        let font = notice_font(dpi);
+        let old = gdi::SelectObject(screen, font);
+        let mut size: RECT = std::mem::zeroed();
+        gdi::DrawTextW(screen, text.as_ptr(), -1, &mut size, gdi::DT_CALCRECT | gdi::DT_SINGLELINE);
+        gdi::SelectObject(screen, old);
+        gdi::DeleteObject(font);
+        gdi::ReleaseDC(std::ptr::null_mut(), screen);
+        let (width, height) = (size.right + 48 * dpi / 96, 44 * dpi / 96);
+
+        let monitor = gdi::MonitorFromWindow(wm::GetForegroundWindow(), gdi::MONITOR_DEFAULTTONEAREST);
+        let mut info: gdi::MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<gdi::MONITORINFO>() as u32;
+        gdi::GetMonitorInfoW(monitor, &mut info);
+        let area = info.rcMonitor;
+        let window = wm::CreateWindowExW(
+            wm::WS_EX_TOPMOST | wm::WS_EX_LAYERED | wm::WS_EX_TRANSPARENT | wm::WS_EX_NOACTIVATE | wm::WS_EX_TOOLWINDOW,
+            NOTICE_CLASS.as_ptr(),
+            text.as_ptr(),
+            wm::WS_POPUP,
+            (area.left + area.right - width) / 2,
+            area.top + 40 * dpi / 96,
+            width,
+            height,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        if window.is_null() {
+            return;
+        }
+        wm::SetLayeredWindowAttributes(window, 0, 235, wm::LWA_ALPHA);
+        wm::SetWindowDisplayAffinity(window, wm::WDA_EXCLUDEFROMCAPTURE);
+        wm::ShowWindow(window, wm::SW_SHOWNOACTIVATE);
+        wm::SetTimer(window, 1, 2000, None);
+        let mut message: wm::MSG = std::mem::zeroed();
+        while wm::GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+            wm::DispatchMessageW(&message);
+        }
+    }
+}
+
+unsafe extern "system" fn notice_events(window: HWND, message: u32, wparam: usize, lparam: LPARAM) -> isize {
+    use windows_sys::Win32::Graphics::Gdi as gdi;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    // SAFETY: Windows passes a live window; the buffer's length is passed with it.
+    unsafe {
+        match message {
+            wm::WM_PAINT => {
+                let mut paint: gdi::PAINTSTRUCT = std::mem::zeroed();
+                let target = gdi::BeginPaint(window, &mut paint);
+                let mut area: RECT = std::mem::zeroed();
+                wm::GetClientRect(window, &mut area);
+                let mut text = [0u16; 128];
+                wm::GetWindowTextW(window, text.as_mut_ptr(), text.len() as i32);
+                paint_notice(target, area, &text);
+                gdi::EndPaint(window, &paint);
+                0
+            }
+            wm::WM_TIMER => {
+                wm::DestroyWindow(window);
+                0
+            }
+            wm::WM_DESTROY => {
+                wm::PostQuitMessage(0);
+                0
+            }
+            _ => wm::DefWindowProcW(window, message, wparam, lparam),
+        }
+    }
+}
+
+fn notice_font(dpi: i32) -> windows_sys::Win32::Graphics::Gdi::HGDIOBJ {
+    use windows_sys::Win32::Graphics::Gdi as gdi;
+    let face = wide("Segoe UI");
+    // SAFETY: the name ends in zero.
+    unsafe { gdi::CreateFontW(-17 * dpi / 96, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 5, 0, face.as_ptr()) }
+}
+
+/// Dark box with the program's orange edge. `text` ends in zero.
+///
+/// # Safety
+/// `target` has to be a live device context.
+unsafe fn paint_notice(target: windows_sys::Win32::Graphics::Gdi::HDC, area: RECT, text: &[u16]) {
+    use windows_sys::Win32::Graphics::Gdi as gdi;
+    // SAFETY: the caller gives a live context; brushes and font are released here.
+    unsafe {
+        let dpi = gdi::GetDeviceCaps(target, gdi::LOGPIXELSX as i32).max(96);
+        let fill = |area: &RECT, colour: u32| {
+            let brush = gdi::CreateSolidBrush(colour);
+            gdi::FillRect(target, area, brush);
+            gdi::DeleteObject(brush);
+        };
+        fill(&area, 0x0018_1818);
+        fill(&RECT { right: area.left + 5 * dpi / 96, ..area }, 0x0035_6BFF);
+        let font = notice_font(dpi);
+        let old = gdi::SelectObject(target, font);
+        gdi::SetBkMode(target, gdi::TRANSPARENT as _);
+        gdi::SetTextColor(target, 0x00F0_F0F0);
+        let mut inside = area;
+        gdi::DrawTextW(target, text.as_ptr(), -1, &mut inside, gdi::DT_CENTER | gdi::DT_VCENTER | gdi::DT_SINGLELINE);
+        gdi::SelectObject(target, old);
+        gdi::DeleteObject(font);
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use windows_sys::Win32::Graphics::Gdi as gdi;
+
+    /// Drawn into memory, so nothing appears on the screen.
+    #[test]
+    fn the_notice_shows_its_edge_and_words() {
+        // SAFETY: everything made here is released here.
+        unsafe {
+            let screen = gdi::GetDC(std::ptr::null_mut());
+            let memory = gdi::CreateCompatibleDC(screen);
+            let bitmap = gdi::CreateCompatibleBitmap(screen, 300, 60);
+            let old = gdi::SelectObject(memory, bitmap);
+            paint_notice(memory, RECT { left: 0, top: 0, right: 300, bottom: 60 }, &wide("Clip saved"));
+            assert_eq!(gdi::GetPixel(memory, 1, 30), 0x0035_6BFF);
+            assert_eq!(gdi::GetPixel(memory, 250, 5), 0x0018_1818);
+            assert!((60..240).any(|x| (15..45).any(|y| gdi::GetPixel(memory, x, y) == 0x00F0_F0F0)));
+            gdi::SelectObject(memory, old);
+            gdi::DeleteObject(bitmap);
+            gdi::DeleteDC(memory);
+            gdi::ReleaseDC(std::ptr::null_mut(), screen);
+        }
+    }
+}

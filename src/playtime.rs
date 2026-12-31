@@ -37,9 +37,13 @@ pub struct Entry {
     pub path: String,
 }
 
+/// Every field has a default: a file of an earlier version has to open.
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Playtime {
     pub games: BTreeMap<String, Entry>,
+    /// Days of games the user deleted, so no backup brings them back on its own.
+    removed: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 pub fn today() -> String {
@@ -137,14 +141,44 @@ fn unseal(bytes: &[u8]) -> Option<Vec<u8>> {
 
 impl Playtime {
     pub fn load() -> Self {
-        let playtime = Self::load_from(&places(), &backups(&backup_dir()));
+        Self::open(&places(), &backup_dir())
+    }
+
+    fn open(places: &[PathBuf; 2], backup: &Path) -> Self {
+        let mut playtime = Self::load_from(places, &backups(backup));
+        let folders = places.each_ref().map(|p| p.parent().unwrap_or(p).to_path_buf());
+        let found = playtime.take_back(&[folders.as_slice(), &[backup.to_path_buf()]].concat());
         // At once, so a restored backup is in place before today's copy is made.
-        if playtime.total() > 0
-            && let Err(error) = playtime.save()
-        {
-            log::error("playtime not saved", &error);
+        if playtime.total() > 0 {
+            match playtime.save_to(places) {
+                // Only now that their hours are saved; the files themselves stay.
+                Ok(()) => {
+                    for file in found {
+                        // The time of setting aside stays in the name, so none replaces another.
+                        let name = file.file_name().unwrap_or_default().to_string_lossy();
+                        let _ = std::fs::rename(&file, file.with_file_name(name.replace(".broken-", ".recovered-")));
+                    }
+                }
+                Err(error) => log::error("playtime not saved", &error),
+            }
         }
         playtime
+    }
+
+    /// Merges files that were set aside as unreadable and open after all, and names them.
+    fn take_back(&mut self, folders: &[PathBuf]) -> Vec<PathBuf> {
+        let mark = format!("{}.broken-", FILE.trim_end_matches(".dat"));
+        let files = folders.iter().flat_map(|folder| std::fs::read_dir(folder).into_iter().flatten().flatten());
+        let mut found = Vec::new();
+        for file in files.map(|entry| entry.path()) {
+            if file.file_name().is_some_and(|name| name.to_string_lossy().contains(&mark))
+                && let Some(other) = read(&file)
+            {
+                self.merge(other);
+                found.push(file);
+            }
+        }
+        found
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -155,9 +189,10 @@ impl Playtime {
     /// was played here since. One that does not open is set aside, never overwritten.
     fn load_from(places: &[PathBuf; 2], backups: &[PathBuf]) -> Self {
         let mut found: Option<Self> = None;
-        for place in places.iter().chain(backups) {
+        // Newest backup first: it knows best what was deleted.
+        for place in places.iter().chain(backups.iter().rev()) {
             let Ok(bytes) = std::fs::read(place) else { continue };
-            match unseal(&bytes).and_then(|text| serde_json::from_slice::<Self>(&text).ok()) {
+            match parse(&bytes) {
                 Some(playtime) => found.get_or_insert_default().merge(playtime),
                 None => {
                     log::error("playtime file not readable, set aside", &place.to_string_lossy());
@@ -191,10 +226,22 @@ impl Playtime {
     /// Adds what a backup knows, for example from another PC. A day played on both counts once,
     /// with the longer time. `false` for anything ClipCinder did not write.
     pub fn import(&mut self, file: &Path) -> bool {
-        let text = std::fs::read(file).ok().and_then(|bytes| unseal(&bytes));
-        let Some(other) = text.and_then(|text| serde_json::from_slice::<Self>(&text).ok()) else { return false };
+        let Some(other) = read(file) else { return false };
+        // Reading in a backup is asked for, so it may bring deleted games back.
+        for name in other.games.keys() {
+            self.removed.remove(name);
+        }
         self.merge(other);
         true
+    }
+
+    /// Takes a game out, together with the names it had before.
+    pub fn delete(&mut self, name: &str, earlier: &[String]) {
+        let Some(entry) = self.games.remove(name) else { return };
+        for name in earlier.iter().map(String::as_str).chain([name]) {
+            self.games.remove(name);
+            longest(self.removed.entry(name.to_string()).or_default(), &entry.days);
+        }
     }
 
     /// Moves a game's history to another name; times already there for the same day are not added twice.
@@ -203,21 +250,32 @@ impl Playtime {
             && crate::config::own_names(from, to)
             && let Some(entry) = self.games.remove(from)
         {
-            self.merge(Self { games: [(to.to_string(), entry)].into() });
+            self.join(to.to_string(), entry);
         }
     }
 
     /// Takes the longer time of each game and day, so two copies of one history count once.
     fn merge(&mut self, other: Self) {
-        for (name, entry) in other.games {
-            let mine = self.games.entry(name).or_default();
-            for (day, seconds) in entry.days {
-                let known = mine.days.entry(day).or_default();
-                *known = (*known).max(seconds);
+        for (name, mut entry) in other.games {
+            // Filtered by what was deleted here; the other side's own deletions do not apply to it.
+            if let Some(gone) = self.removed.get(&name) {
+                entry.days.retain(|day, seconds| gone.get(day).is_none_or(|deleted| *seconds > *deleted));
+                if entry.days.is_empty() {
+                    continue;
+                }
             }
-            if mine.path.is_empty() {
-                mine.path = entry.path;
-            }
+            self.join(name, entry);
+        }
+        for (name, days) in other.removed {
+            longest(self.removed.entry(name).or_default(), &days);
+        }
+    }
+
+    fn join(&mut self, name: String, entry: Entry) {
+        let mine = self.games.entry(name).or_default();
+        longest(&mut mine.days, &entry.days);
+        if mine.path.is_empty() {
+            mine.path = entry.path;
         }
         self.make_plausible();
     }
@@ -257,6 +315,21 @@ impl Playtime {
             text += &format!("{}. {name}: {}\n", place + 1, format_duration(*seconds));
         }
         text + &tf("Gesamt: {0}", &[&format_duration(ranking.iter().map(|g| g.2).sum())])
+    }
+}
+
+fn parse(bytes: &[u8]) -> Option<Playtime> {
+    serde_json::from_slice(&unseal(bytes)?).ok()
+}
+
+fn read(file: &Path) -> Option<Playtime> {
+    parse(&std::fs::read(file).ok()?)
+}
+
+fn longest(into: &mut BTreeMap<String, u64>, days: &BTreeMap<String, u64>) {
+    for (day, &seconds) in days {
+        let known = into.entry(day.clone()).or_default();
+        *known = (*known).max(seconds);
     }
 }
 
@@ -329,6 +402,33 @@ mod tests {
     }
 
     use super::*;
+
+    /// A file an earlier version wrote lacks what came later, and still counts.
+    #[test]
+    fn a_file_of_an_earlier_version_opens_also_after_it_was_set_aside() {
+        let base = std::env::temp_dir().join(format!("clipcinder-earlier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let places = [base.join("a").join(FILE), base.join("b").join(FILE)];
+        let old = br#"{"games":{"A":{"seconds":60,"days":{"2026-12-30":60},"path":"a.exe"}}}"#;
+        let old = seal(old).unwrap();
+        for place in &places {
+            std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&places[0], &old).unwrap();
+        assert_eq!(Playtime::load_from(&places, &[]).total(), 60);
+
+        // Set aside twice: both count, once, and both files stay.
+        std::fs::rename(&places[0], places[0].with_extension("broken-2026-12-30 23-47-59")).unwrap();
+        let other = br#"{"games":{"B":{"seconds":5,"days":{"2026-12-29":5},"path":"b.exe"}}}"#;
+        std::fs::write(places[0].with_extension("broken-2026-12-31 08-00-00"), seal(other).unwrap()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(Playtime::open(&places, &base.join("Backup")).total(), 65);
+        }
+        let kept = std::fs::read_dir(base.join("a")).unwrap().flatten();
+        let kept = kept.filter(|f| f.file_name().to_string_lossy().contains(".recovered-")).count();
+        assert_eq!(kept, 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn sealed_copies_resist_editing() {
@@ -410,6 +510,37 @@ mod tests {
             std::fs::remove_file(place).unwrap();
         }
         assert_eq!(Playtime::load_from(&places, &backups(&folder)).total(), 300);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_deleted_game_stays_deleted_until_a_backup_is_read_in() {
+        let base = std::env::temp_dir().join(format!("clipcinder-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let places = [base.join("a").join(FILE), base.join("b").join(FILE)];
+        let folder = base.join("Backup");
+        let mut playtime = Playtime::default();
+        playtime.add("(+) Old", "d.exe", "2026-12-29", 100);
+        playtime.save_to(&places).unwrap();
+        back_up_to(&places[0], &folder, "2026-12-29", false).unwrap();
+        playtime.rename("(+) Old", "(+) New");
+        playtime.add("(+) New", "d.exe", "2026-12-30", 500);
+        playtime.save_to(&places).unwrap();
+        back_up_to(&places[0], &folder, "2026-12-30", false).unwrap();
+
+        playtime.delete("(+) New", &["(+) Old".to_string()]);
+        playtime.save_to(&places).unwrap();
+        assert!(Playtime::load_from(&places, &backups(&folder)).games.is_empty());
+
+        // Added again the same day: the new time counts, the deleted one stays away.
+        let mut again = Playtime::load_from(&places, &backups(&folder));
+        again.add("(+) New", "d.exe", "2026-12-30", 7);
+        again.save_to(&places).unwrap();
+        assert_eq!(Playtime::load_from(&places, &backups(&folder)).total(), 7);
+
+        // Asked for by hand, the backup counts again.
+        assert!(again.import(&backups(&folder)[1]));
+        assert_eq!(again.games["(+) New"].seconds, 600);
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -12,12 +12,14 @@ pub const CARD: Color32 = Color32::from_rgb(22, 22, 22);
 pub const RAISED: Color32 = Color32::from_rgb(38, 38, 38);
 pub const INPUT: Color32 = Color32::from_rgb(11, 11, 11);
 pub const LINE: Color32 = Color32::from_rgb(46, 46, 46);
+/// The empty part of sliders and switches: at least 3:1 against cards, so it can be seen.
+pub const TRACK: Color32 = Color32::from_rgb(112, 112, 112);
 pub const TEXT: Color32 = Color32::from_rgb(244, 244, 244);
 pub const MUTED: Color32 = Color32::from_rgb(156, 156, 156);
 pub const ACCENT: Color32 = Color32::from_rgb(255, 107, 53);
 pub const ON_ACCENT: Color32 = Color32::from_rgb(20, 10, 6);
 pub const RECORDING: Color32 = Color32::from_rgb(255, 72, 72);
-const HOVER: Color32 = Color32::from_rgb(52, 52, 52);
+pub const HOVER: Color32 = Color32::from_rgb(52, 52, 52);
 
 /// Height of every button, drop-down and field.
 pub const CONTROL: f32 = 32.0;
@@ -29,6 +31,9 @@ pub mod icon {
     pub const CLIPS: &str = "\u{E714}";
     pub const PLAYTIME: &str = "\u{E823}";
     pub const SOUND: &str = "\u{E767}";
+    pub const MUTE: &str = "\u{E74F}";
+    pub const CUT: &str = "\u{E8C6}";
+    pub const TICK: &str = "\u{E73E}";
     pub const SETTINGS: &str = "\u{E713}";
     pub const PLAY: &str = "\u{E768}";
     pub const PAUSE: &str = "\u{E769}";
@@ -58,6 +63,7 @@ pub mod icon {
     pub const SHARE: &str = "\u{E72D}";
     pub const UPLOAD: &str = "\u{E898}";
     pub const SAVE: &str = "\u{E74E}";
+    pub const CHEVRON: &str = "\u{E70D}";
 }
 
 const ICONS: &str = "icons";

@@ -231,7 +231,11 @@ fn activity(ui: &mut egui::Ui, state: &State, today: &str) {
     theme::card().inner_margin(12).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(theme::muted(t("Alle Spiele, letzte 30 Tage")).size(12.0));
-        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), egui::Sense::hover());
+        let (area, chart) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), egui::Sense::hover());
+        // The bars in words, for a screen reader.
+        let total = format_duration(days.iter().map(|d| d.1).sum());
+        let summary = format!("{}: {total}", t("Alle Spiele, letzte 30 Tage"));
+        chart.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &summary));
         let step = area.width() / DAYS as f32;
         for (i, (day, seconds)) in days.iter().enumerate() {
             let column =
@@ -245,11 +249,25 @@ fn activity(ui: &mut egui::Ui, state: &State, today: &str) {
             let tip = format!("{}: {}", i18n::date(day), format_duration(*seconds));
             ui.interact(column, ui.scope_id().with(("day", i)), egui::Sense::hover()).on_hover_text(tip);
         }
+        let small = |text: String| theme::muted(text).size(11.0);
+        ui.horizontal(|ui| {
+            ui.label(small(i18n::date(&days[0].0)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(small(i18n::date(today)));
+                if let Some((day, seconds)) = days.iter().max_by_key(|d| d.1).filter(|d| d.1 > 0) {
+                    ui.add_space(16.0);
+                    let peak = format!("{}, {}", i18n::date(day), format_duration(*seconds));
+                    ui.label(small(tf("Höchstwert: {0}", &[&peak])));
+                }
+            });
+        });
     });
 }
 
 impl PlaytimePage {
     pub fn poll(&mut self, draft: &mut Config, shared: &Shared) {
+        // Here, as the game's own page asks for pictures too.
+        self.chosen_picture(draft);
         let mut design = draft.share.clone();
         self.share.finish_work(&mut design, shared);
         draft.share = design;
@@ -266,6 +284,20 @@ impl PlaytimePage {
         art.collect(ctx);
         art.want(name, entry, config);
         art.get(name).map(|shown| shown.cover.clone())
+    }
+
+    /// The game's wide picture, darkened so that what stands on it reads; plain until it is looked up.
+    pub fn backdrop(&mut self, ui: &egui::Ui, name: &str, entry: &Entry, config: &Config, rect: Rect) {
+        self.cover(ui.ctx(), name, entry, config);
+        match self.art.as_ref().and_then(|art| art.get(name)) {
+            Some(shown) => {
+                picture(ui, &shown.hero, rect, 12);
+                ui.painter().rect_filled(rect, 12, Color32::from_black_alpha(110));
+            }
+            None => {
+                ui.painter().rect_filled(rect, 12, theme::CARD);
+            }
+        }
     }
 
     /// The window's graphics device paints the share cards.
@@ -293,7 +325,7 @@ impl PlaytimePage {
         shared: &Shared,
         notice: &mut String,
     ) -> bool {
-        let mut changed = self.chosen_picture(draft);
+        let mut changed = false;
         let name = self.shown(state);
         let art = self.art.get_or_insert_with(|| Art::new(ui.ctx().clone()));
         art.collect(ui.ctx());
@@ -333,30 +365,11 @@ impl PlaytimePage {
                 {
                     self.renaming = Some((name.clone(), plain.into()));
                 }
-                ui.menu_button(t("Bilder ändern"), |ui| {
-                    for (label, is_banner) in
-                        [(t("Eigenes Cover wählen …"), false), (t("Eigenes Banner wählen …"), true)]
-                    {
-                        if ui.add_enabled(self.picking.is_none(), egui::Button::new(label)).clicked() {
-                            let (send, answer) = mpsc::channel();
-                            let ctx = ui.ctx().clone();
-                            thread::spawn(move || {
-                                let _ = send.send(win::pick_picture());
-                                ctx.request_repaint();
-                            });
-                            self.picking = Some((name.clone(), is_banner, answer));
-                        }
-                    }
-                    if ui.button(t("Automatisch suchen")).clicked() {
-                        artwork::forget(&name);
-                        changed |= draft.art.remove(&name).is_some();
-                        art.slots.remove(&name);
-                    }
-                });
+                changed |= self.picture_menu(ui, &name, draft);
             });
         });
 
-        changed |= self.rename(ui, &name, state, draft, shared, notice);
+        changed |= self.rename(ui, &name, state, draft, shared, notice).is_some();
         let Some(art) = self.art.as_mut() else { return changed };
         activity(ui, state, &today);
 
@@ -400,7 +413,7 @@ impl PlaytimePage {
                 }
                 line(ui, top.left_bottom() + vec2(0.0, 6.0), 150.0, &title, 13.0, theme::TEXT);
                 line(ui, top.left_bottom() + vec2(0.0, 25.0), 150.0, &time, 12.0, theme::MUTED);
-                if response.on_hover_text(title).clicked() {
+                if response.on_hover_text(format!("{title}\n{}", t("Spiel öffnen"))).clicked() {
                     self.selected = Some((*game).to_string());
                     self.opened = self.selected.clone();
                     ui.ctx().request_repaint();
@@ -435,10 +448,9 @@ impl PlaytimePage {
     }
 
     /// Takes over the file the user picked, once the dialog is closed.
-    fn chosen_picture(&mut self, draft: &mut Config) -> bool {
-        let Some((name, is_banner, answer)) = &self.picking else { return false };
-        let Ok(chosen) = answer.try_recv() else { return false };
-        let changed = chosen.is_some();
+    fn chosen_picture(&mut self, draft: &mut Config) {
+        let Some((name, is_banner, answer)) = &self.picking else { return };
+        let Ok(chosen) = answer.try_recv() else { return };
         if let Some(path) = chosen {
             let custom = draft.art.entry(name.clone()).or_default();
             if *is_banner {
@@ -448,6 +460,31 @@ impl PlaytimePage {
             }
         }
         self.picking = None;
+    }
+
+    /// Own cover or banner, or back to the pictures found automatically. `true` after the latter.
+    pub fn picture_menu(&mut self, ui: &mut egui::Ui, name: &str, draft: &mut Config) -> bool {
+        let mut changed = false;
+        ui.menu_button(t("Bilder ändern"), |ui| {
+            for (label, is_banner) in [(t("Eigenes Cover wählen …"), false), (t("Eigenes Banner wählen …"), true)] {
+                if ui.add_enabled(self.picking.is_none(), egui::Button::new(label)).clicked() {
+                    let (send, answer) = mpsc::channel();
+                    let ctx = ui.ctx().clone();
+                    thread::spawn(move || {
+                        let _ = send.send(win::pick_picture());
+                        ctx.request_repaint();
+                    });
+                    self.picking = Some((name.to_string(), is_banner, answer));
+                }
+            }
+            if ui.button(t("Automatisch suchen")).clicked() {
+                artwork::forget(name);
+                changed = draft.art.remove(name).is_some();
+                if let Some(art) = self.art.as_mut() {
+                    art.slots.remove(name);
+                }
+            }
+        });
         changed
     }
 
@@ -499,8 +536,39 @@ impl PlaytimePage {
         });
     }
 
-    /// The field for a new name, below the figures of the game being renamed.
-    fn rename(
+    pub fn start_renaming(&mut self, name: &str) {
+        let plain = name.strip_prefix(games::OWN_MARK).unwrap_or(name);
+        self.renaming = Some((name.into(), plain.into()));
+    }
+
+    pub fn is_renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
+
+    /// Takes a game added by hand out of the library and no longer counts its program.
+    pub fn remove(&mut self, name: &str, draft: &mut Config, shared: &Shared) {
+        let mut live = shared.lock().unwrap();
+        let Some(path) = live.playtime.games.get(name).map(|e| e.path.to_lowercase()) else { return };
+        let exact = draft.added_games.iter().any(|p| p.to_lowercase() == path);
+        let file = |p: &str| Path::new(p).file_name().map(|f| f.to_ascii_lowercase());
+        draft.added_games.retain(|p| match exact {
+            true => p.to_lowercase() != path,
+            false => file(p) != file(&path),
+        });
+        live.config.added_games = draft.added_games.clone();
+        let earlier: Vec<String> =
+            draft.game_names.iter().filter(|(_, new)| *new == name).map(|(old, _)| old.clone()).collect();
+        let playtime = Arc::make_mut(&mut live.playtime);
+        playtime.delete(name, &earlier);
+        if let Err(error) = playtime.save() {
+            crate::log::error("playtime not saved", &error);
+        }
+        self.selected = None;
+    }
+
+    /// The field for a new name, below the figures of the game being renamed. Gives the new name
+    /// once it is saved.
+    pub fn rename(
         &mut self,
         ui: &mut egui::Ui,
         name: &str,
@@ -508,11 +576,11 @@ impl PlaytimePage {
         draft: &mut Config,
         shared: &Shared,
         notice: &mut String,
-    ) -> bool {
-        let Some((from, typed)) = &mut self.renaming else { return false };
+    ) -> Option<String> {
+        let (from, typed) = self.renaming.as_mut()?;
         if from != name {
             self.renaming = None;
-            return false;
+            return None;
         }
         let (mut save, mut cancel) = (false, false);
         ui.horizontal(|ui| {
@@ -525,10 +593,10 @@ impl PlaytimePage {
         let to = format!("{}{plain}", games::OWN_MARK);
         if cancel || (save && (plain.is_empty() || to == name)) {
             self.renaming = None;
-            return false;
+            return None;
         }
         if !save {
-            return false;
+            return None;
         }
         // The same program under its old name again, as after reading in a backup, joins its history.
         let program = |game: &str| {
@@ -537,7 +605,7 @@ impl PlaytimePage {
         };
         if state.playtime.games.contains_key(&to) && program(name) != program(&to) {
             *notice = t("Diesen Namen gibt es schon.").into();
-            return false;
+            return None;
         }
         draft.rename_game(name, &to);
         {
@@ -553,9 +621,9 @@ impl PlaytimePage {
                 crate::log::error("playtime not saved", &error);
             }
         }
-        self.selected = Some(to);
+        self.selected = Some(to.clone());
         self.renaming = None;
-        true
+        Some(to)
     }
 
     fn manage(&mut self, ui: &mut egui::Ui, state: &State, draft: &mut Config, notice: &mut String) -> bool {

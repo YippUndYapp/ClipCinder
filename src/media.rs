@@ -95,6 +95,22 @@ pub fn sort_into_folders(root: &Path) {
 }
 
 /// Clips and pictures in `folder` and its game folders, newest first.
+/// A game's name without the characters a file or folder name cannot hold.
+pub fn file_safe(game: &str) -> String {
+    game.chars().map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect()
+}
+
+/// Clips carry the file-safe name of their game; this gives them the real one back.
+pub fn real_names<'a>(clips: &mut [Clip], games: impl Iterator<Item = &'a String>) {
+    let changed: Vec<(String, &String)> =
+        games.map(|name| (file_safe(name), name)).filter(|(safe, name)| safe != *name).collect();
+    for clip in clips {
+        if let Some((_, name)) = changed.iter().find(|(safe, _)| *safe == clip.game) {
+            clip.game = (*name).clone();
+        }
+    }
+}
+
 pub fn list(folder: &Path) -> Vec<Clip> {
     let mut clips: Vec<Clip> = files(folder)
         .filter_map(|entry| {
@@ -397,6 +413,24 @@ fn encode(export: &Export, out: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clip_gets_the_real_name_of_its_game_back() {
+        let clip = |game: &str| Clip {
+            path: PathBuf::new(),
+            file: String::new(),
+            game: game.into(),
+            when: String::new(),
+            bytes: 0,
+            is_picture: false,
+            in_place: false,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let mut clips = [clip("Half-Life_ Alyx"), clip("Discord")];
+        let games = ["Half-Life: Alyx".to_string(), "Discord".to_string()];
+        real_names(&mut clips, games.iter());
+        assert_eq!(clips.map(|c| c.game), ["Half-Life: Alyx", "Discord"]);
+    }
 
     /// Reads the names in the real clip folder and sorts empty stand-ins elsewhere.
     #[test]

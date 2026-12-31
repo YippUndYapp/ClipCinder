@@ -70,6 +70,7 @@ pub struct App {
     taken_keys: String,
     /// The message currently floating at the bottom.
     toast: Option<(String, Instant)>,
+    failure: String,
     /// Set for a start in the background until the window has been hidden.
     start_hidden: bool,
     /// The window has been on screen at least once.
@@ -167,6 +168,7 @@ impl App {
             notice: String::new(),
             taken_keys: String::new(),
             toast: None,
+            failure: String::new(),
             start_hidden: start_hidden && tray.is_some(),
             shown: false,
             hotkeys: system.then(|| GlobalHotKeyManager::new().ok()).flatten(),
@@ -290,6 +292,7 @@ impl App {
         self.settings.reload_choices();
         self.page = page;
         self.library.close();
+        self.library.close_game();
     }
 
     #[cfg(debug_assertions)]
@@ -318,25 +321,55 @@ impl App {
 
     fn show_toast(&mut self, ctx: &egui::Context) {
         // Taken, not copied: the same message can appear again later.
-        let mut new =
-            [std::mem::take(&mut self.shared.lock().unwrap().message), std::mem::take(&mut self.notice)].to_vec();
+        let (message, failure) = {
+            let mut state = self.shared.lock().unwrap();
+            (std::mem::take(&mut state.message), std::mem::take(&mut state.failure))
+        };
+        let mut new = [message, std::mem::take(&mut self.notice)].to_vec();
         new.retain(|text| !text.is_empty());
         if !new.is_empty() {
             self.toast = Some((new.join("\n"), Instant::now()));
         }
-        let Some((text, since)) = &self.toast else { return };
+        if !failure.is_empty() {
+            // Running work has ended with it.
+            self.toast = self.toast.take().filter(|(text, _)| !text.ends_with('…'));
+            self.failure = failure;
+        }
         // "…" marks work that is still running: it stays until the result replaces it.
-        if since.elapsed() > Duration::from_secs(8) && !text.ends_with('…') {
+        if self.toast.as_ref().is_some_and(|(t, since)| since.elapsed() > Duration::from_secs(8) && !t.ends_with('…')) {
             self.toast = None;
+        }
+        if self.toast.is_none() && self.failure.is_empty() {
             return;
         }
+        let mut close = false;
         let area = egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_TOP, [28.0, 56.0]);
-        area.interactable(false).show(ctx, |ui| {
-            theme::card().fill(theme::RAISED).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
-                ui.set_max_width(520.0);
-                ui.label(text);
-            });
+        area.order(egui::Order::Foreground).interactable(!self.failure.is_empty()).show(ctx, |ui| {
+            let card = || theme::card().fill(theme::RAISED).inner_margin(egui::Margin::symmetric(16, 10));
+            if let Some((text, _)) = &self.toast {
+                card().show(ui, |ui| {
+                    ui.set_max_width(520.0);
+                    ui.label(text);
+                });
+            }
+            // A failure does not slip away while nobody is looking.
+            if !self.failure.is_empty() {
+                card().stroke(egui::Stroke::new(1.0, theme::RECORDING)).show(ui, |ui| {
+                    ui.set_width(520.0);
+                    ui.horizontal(|ui| {
+                        // A fixed cell for the words keeps the cross at the right edge.
+                        ui.vertical(|ui| {
+                            ui.set_width(470.0);
+                            ui.label(&self.failure);
+                        });
+                        close = theme::icon_button(ui, theme::icon::REMOVE, t("Schließen")).clicked();
+                    });
+                });
+            }
         });
+        if close {
+            self.failure.clear();
+        }
     }
 
     /// Stays until closed, so the link cannot vanish before it is copied.
@@ -401,13 +434,24 @@ impl App {
     /// Status and the most used actions, the same on every page.
     fn top_bar(&mut self, ui: &mut egui::Ui, state: &State) {
         ui.spacing_mut().item_spacing.x = 8.0;
-        ui.add_space(5.0);
+        // The logo stands over the navigation and the first button flush with the page below.
+        let rail = RAIL + 12.0;
+        ui.add_space((rail / 2.0 - 13.0 - ui.cursor().left()).max(0.0));
         theme::logo(ui, 26.0);
-        ui.add_space(5.0);
-        ui.add_space(8.0);
+        ui.add_space((rail + 20.0 - ui.cursor().left()).max(0.0));
 
-        let game = state.running.first().map_or(t("Wartet auf Spiel"), |g| g.name.as_str());
-        let status = chip(ui, theme::icon(theme::icon::GAME), game).on_hover_text(t("Schnelleinstellungen"));
+        // A long name is cut so that the buttons beside it stay in the window.
+        let idle = match state.recording_since {
+            Some(_) => t("Aufnahme läuft"),
+            None => t("Wartet auf Spiel"),
+        };
+        let mut game = state.running.first().map_or_else(|| idle.into(), |g| g.name.clone());
+        if let Some((end, _)) = game.char_indices().nth(22).filter(|_| !state.running.is_empty()) {
+            game.truncate(end);
+            game.push('…');
+        }
+        let menu = chip(theme::icon(theme::icon::GAME), &game).right_text(theme::icon(theme::icon::CHEVRON).size(10.0));
+        let status = ui.add(menu).on_hover_text(t("Schnelleinstellungen"));
         egui::Popup::menu(&status).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(320.0).show(
             |ui| {
                 // Menus drop button frames; this one is a small panel of controls.
@@ -419,11 +463,18 @@ impl App {
             },
         );
 
-        let key = |text: &str| RichText::new(if text.is_empty() { "–" } else { text }).size(11.0).strong();
-        let clip = tf("Clip {0}", &[&settings::length(self.draft.clip_seconds)]);
+        // Says what it does; the key stands behind it.
+        let with_key = |text: &str, key: &str| match key.is_empty() {
+            true => text.to_string(),
+            false => format!("{text} ({key})"),
+        };
+        let clip = with_key(t("Clip speichern"), &self.draft.hotkey);
+        let lasts = tf("Speichert die letzten {0}", &[&settings::length(self.draft.clip_seconds)]);
         let enabled = state.buffering;
         ui.add_enabled_ui(enabled, |ui| {
-            if chip(ui, key(&self.draft.hotkey), &clip)
+            if ui
+                .add(chip(theme::icon(theme::icon::SAVE), &clip))
+                .on_hover_text(lasts)
                 .on_disabled_hover_text(t("Geht, sobald ein Spiel läuft."))
                 .clicked()
             {
@@ -434,15 +485,30 @@ impl App {
             Some(since) => {
                 let s = since.elapsed().as_secs();
                 let text = tf("Aufnahme {0}  ■ Stopp", &[&format!("{:02}:{:02}", s / 60, s % 60)]);
-                chip(ui, RichText::new("●").color(theme::RECORDING), &text)
+                let dot = RichText::new("●").color(theme::RECORDING);
+                ui.add(chip(dot, &text).fill(theme::RECORDING.gamma_multiply(0.3)))
             }
-            None => chip(ui, key(&self.draft.record_hotkey), t("Aufnahme")),
+            None => {
+                let text = with_key(t("Aufnahme starten"), &self.draft.record_hotkey);
+                ui.add(chip(RichText::new("●").color(theme::MUTED), &text))
+            }
         };
         if record.clicked() {
             let _ = self.commands.send(Command::ToggleRecording);
         }
-        let quality = format!("{} FPS · {} Mbit", self.draft.fps, self.draft.bitrate_mbit);
-        if chip(ui, theme::icon(theme::icon::SETTINGS), &quality).on_hover_text(t("Qualität")).clicked() {
+        let level = settings::PRESETS
+            .iter()
+            .find(|(_, fps, bitrate)| (self.draft.fps, self.draft.bitrate_mbit) == (*fps, *bitrate))
+            .map_or_else(|| t("Eigene"), |(name, ..)| t(name));
+        let full = tf("Qualität: {0}", &[&level]);
+        let figures = format!("{full}, {} FPS · {} Mbit", self.draft.fps, self.draft.bitrate_mbit);
+        // Only the gear where the name would push the camera out of the window.
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let needed = ui.painter().layout_no_wrap(full.clone(), font, theme::MUTED).size().x + 100.0;
+        let shown = if ui.available_width() < needed { "" } else { full.as_str() };
+        let quality = ui.add(chip(theme::icon(theme::icon::SETTINGS), shown));
+        quality.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &figures));
+        if quality.on_hover_text(figures).clicked() {
             self.go_to(Page::Settings(Section::Quality));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -458,15 +524,15 @@ impl App {
         for (page, code, name) in [
             (Page::Library, theme::icon::CLIPS, t("Clips")),
             (Page::Playtime, theme::icon::PLAYTIME, t("Spielzeit")),
-            (audio, theme::icon::SOUND, t("Ton & Mikrofon")),
+            (audio, theme::icon::SOUND, t("Ton")),
         ] {
-            // Sound is a shortcut into the settings; there the gear stays lit, as on the other settings pages.
-            if rail_item(ui, code, name, self.page == page && page != audio).clicked() {
+            if rail_item(ui, code, name, self.page == page).clicked() {
                 self.go_to(page);
             }
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-            let settings = matches!(self.page, Page::Settings(_));
+            // Sound has its own entry; the gear stands for the other settings pages.
+            let settings = matches!(self.page, Page::Settings(_)) && self.page != audio;
             if rail_item(ui, theme::icon::SETTINGS, t("Einstellungen"), settings).clicked() {
                 self.go_to(Page::Settings(Section::Clips));
             }
@@ -486,7 +552,7 @@ impl App {
                     let button =
                         egui::Button::new((theme::icon(code).color(colour), RichText::new(t(name)).color(colour)))
                             .fill(if selected { theme::RAISED } else { Color32::TRANSPARENT })
-                            .stroke(egui::Stroke::NONE)
+                            .stroke(egui::Stroke::new(1.0, if selected { theme::TRACK } else { Color32::TRANSPARENT }))
                             .right_text("")
                             .min_size(egui::vec2(170.0, 36.0));
                     if ui.add(button).clicked() {
@@ -521,27 +587,54 @@ impl App {
 }
 
 /// A flat button in the top bar: a key or icon, then its meaning.
-fn chip(ui: &mut egui::Ui, mark: RichText, text: &str) -> egui::Response {
-    let button = egui::Button::new((mark.color(theme::TEXT), RichText::new(text).color(theme::MUTED)))
+fn chip(mark: RichText, text: &str) -> egui::Button<'static> {
+    egui::Button::new((mark, RichText::new(text.to_string()).color(theme::MUTED)))
         .fill(theme::RAISED)
         .stroke(egui::Stroke::NONE)
-        .min_size(egui::vec2(0.0, theme::CONTROL));
-    ui.add(button)
+        .min_size(egui::vec2(0.0, theme::CONTROL))
 }
 
+/// A clear ring around what the keyboard is on; after a click there is none.
+fn focus_ring(ctx: &egui::Context) {
+    let id = egui::Id::unique("keyboard-focus");
+    let used = ctx.input(|i| {
+        use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Tab};
+        let keys = [Tab, ArrowUp, ArrowDown, ArrowLeft, ArrowRight].iter().any(|&key| i.key_pressed(key));
+        if i.pointer.any_pressed() { Some(false) } else { keys.then_some(true) }
+    });
+    if let Some(keys) = used {
+        ctx.data_mut(|d| d.insert_temp(id, keys));
+    }
+    if !ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
+        return;
+    }
+    let Some(focused) = ctx.memory(|m| m.focused()).and_then(|f| ctx.read_response(f)) else { return };
+    let ring = egui::Stroke::new(2.0, theme::TEXT);
+    let painter = ctx.layer_painter(focused.layer_id);
+    painter.rect_stroke(focused.interact_rect.expand(2.0), 8, ring, egui::StrokeKind::Outside);
+}
+
+/// Width of a navigation entry; its name stands under the icon.
+const RAIL: f32 = 76.0;
+
 fn rail_item(ui: &mut egui::Ui, code: &str, name: &str, selected: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+    // A long name in another language takes a second line rather than losing its end.
+    let font = egui::FontId::proportional(12.0);
+    let mut job = egui::text::LayoutJob::simple(name.into(), font, Color32::PLACEHOLDER, RAIL - 4.0);
+    job.halign = egui::Align::Center;
+    let label = ui.painter().layout_job(job);
+    let size = egui::vec2(RAIL, 39.0 + label.size().y);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name));
     let lit = response.hovered() || response.has_focus();
     if selected || lit {
-        ui.painter().circle_filled(rect.center(), 20.0, theme::RAISED);
-    }
-    if response.has_focus() {
-        ui.painter().circle_stroke(rect.center(), 20.0, egui::Stroke::new(1.0, theme::TEXT));
+        ui.painter().rect_filled(rect, 10, theme::RAISED);
     }
     let colour = if selected || lit { theme::TEXT } else { theme::MUTED };
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, code, theme::icon_font(18.0), colour);
-    response.on_hover_text(name)
+    let icon = egui::pos2(rect.center().x, rect.top() + 19.0);
+    ui.painter().text(icon, egui::Align2::CENTER_CENTER, code, theme::icon_font(18.0), colour);
+    ui.painter().galley(egui::pos2(rect.center().x, rect.top() + 32.0), label, colour);
+    response
 }
 
 impl eframe::App for App {
@@ -581,16 +674,18 @@ impl eframe::App for App {
             return;
         }
         let state = self.shared.lock().unwrap().clone();
-        let top = egui::Frame::new().fill(theme::CHROME).inner_margin(egui::Margin::symmetric(10, 8));
+        // The right margin is the page's, so the screenshot button ends where the page does.
+        let margin = egui::Margin { left: 10, right: 20, top: 8, bottom: 8 };
+        let top = egui::Frame::new().fill(theme::CHROME).inner_margin(margin);
         egui::Panel::top("status").exact_size(48.0).resizable(false).show_separator_line(false).frame(top).show(
             ui,
             |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| self.top_bar(ui, &state));
             },
         );
-        let side = egui::Frame::new().fill(theme::CHROME).inner_margin(egui::Margin::symmetric(8, 8));
+        let side = egui::Frame::new().fill(theme::CHROME).inner_margin(egui::Margin::symmetric(6, 8));
         egui::Panel::left("navigation")
-            .exact_size(56.0)
+            .exact_size(RAIL + 12.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(side)
@@ -623,6 +718,7 @@ impl eframe::App for App {
         self.playtime.poll(&mut self.draft, &self.shared);
         self.apply_changes(ui.ctx());
         self.show_toast(ui.ctx());
+        focus_ring(ui.ctx());
         self.show_upload(ui.ctx(), &state);
         update::show(ui.ctx(), &self.updater);
         ui.ctx().request_repaint_after(Duration::from_secs(1));

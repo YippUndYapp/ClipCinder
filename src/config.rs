@@ -238,6 +238,8 @@ pub struct Config {
     pub game_names: BTreeMap<String, String>,
     /// Full exe paths that are never counted.
     pub ignored_games: Vec<String>,
+    /// A few words over the game when a clip is saved.
+    pub show_notice: bool,
 }
 
 impl Config {
@@ -319,6 +321,7 @@ impl Default for Config {
             added_games: Vec::new(),
             game_names: BTreeMap::new(),
             ignored_games: Vec::new(),
+            show_notice: true,
         }
     }
 }

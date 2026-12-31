@@ -4,7 +4,7 @@
 #define AppName "ClipCinder"
 #define AppExe "ClipCinder.exe"
 #ifndef AppVersion
-  #define AppVersion "1.0.2"
+  #define AppVersion "1.0.3"
 #endif
 #define Url "https://github.com/YippUndYapp/ClipCinder"
 #define Ffmpeg "ffmpeg\ffmpeg-9.1-essentials_build"

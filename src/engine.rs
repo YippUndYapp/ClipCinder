@@ -39,6 +39,8 @@ pub struct State {
     pub buffering: bool,
     pub recording_since: Option<Instant>,
     pub message: String,
+    /// Something that went wrong; the window keeps it until it is closed.
+    pub failure: String,
     /// Level and volume of every recorded track, while something is recording.
     pub meters: Vec<(Source, Arc<Channel>)>,
     /// Raised whenever a new clip or picture appeared in the clip folder.
@@ -84,7 +86,7 @@ pub fn start(config: Config) -> (Sender<Command>, Shared) {
         let mut state = shared.lock().unwrap();
         if state.config.was_damaged {
             let aside = config::data_dir().join("config.damaged.json");
-            state.message = tf(
+            state.failure = tf(
                 "Die Einstellungen waren beschädigt und stehen auf Standard. Die alte Datei: {0}",
                 &[&aside.display()],
             );
@@ -142,12 +144,14 @@ fn rescue(shared: &Shared) -> bool {
     let Some(first) = std::fs::read_to_string(marker()).ok().and_then(|n| n.trim().parse().ok()) else { return true };
     let config = shared.lock().unwrap().config.clone();
     let out = new_file(&config, "Desktop", "mp4");
+    let mut lost = false;
     let message = match recorder::rescue(&buffer_dir(), first, &config, &out) {
         Ok(()) => {
             tf("Aufnahme nach einem Absturz gerettet: {0}", &[&out.file_stem().unwrap_or_default().to_string_lossy()])
         }
         Err(error) => {
             log::error("recording not rescued", &error);
+            lost = true;
             // Moved aside instead of deleted. Nothing to move means nothing to lose.
             match recorder::keep(&buffer_dir()) {
                 Some(place) => tf("Die Aufnahmeteile bleiben erhalten in {0}", &[&place.display()]),
@@ -157,7 +161,10 @@ fn rescue(shared: &Shared) -> bool {
     };
     let mut state = shared.lock().unwrap();
     state.library_version += 1;
-    state.message = message;
+    match lost {
+        true => state.failure = message,
+        false => state.message = message,
+    }
     true
 }
 
@@ -183,7 +190,7 @@ fn needs_restart(old: &Config, new: &Config) -> bool {
 
 /// A new file in the game's folder.
 fn new_file(config: &Config, game: &str, extension: &str) -> PathBuf {
-    let game: String = game.chars().map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    let game = media::file_safe(game);
     media::game_folder(&config.clips_dir, &game).join(file_name(&game, extension))
 }
 
@@ -216,6 +223,8 @@ struct Engine {
     scanned: Option<Instant>,
     /// The window that was in front then.
     front: usize,
+    /// The games added by hand at the last look.
+    added: Vec<String>,
     /// Playtime that is not on disk yet.
     unsaved: bool,
     recorder: Option<Recorder>,
@@ -249,6 +258,7 @@ impl Engine {
             running: Vec::new(),
             scanned: None,
             front: 0,
+            added: Vec::new(),
             unsaved: false,
             recorder: None,
             seen: None,
@@ -269,6 +279,10 @@ impl Engine {
         self.shared.lock().unwrap().message = text.into();
     }
 
+    fn failed(&self, text: impl Into<String>) {
+        self.shared.lock().unwrap().failure = text.into();
+    }
+
     fn config(&self) -> Config {
         self.shared.lock().unwrap().config.clone()
     }
@@ -287,7 +301,9 @@ impl Engine {
         // Listing every process is the one costly thing done all day. A game takes the front when it
         // starts and gives it up when it ends, so a change there is looked into at once.
         let front = win::front_window();
-        if front != self.front || self.scanned.is_none_or(|t| t.elapsed() >= SCAN_EVERY) {
+        let listed_anew = self.added != config.added_games;
+        if front != self.front || listed_anew || self.scanned.is_none_or(|t| t.elapsed() >= SCAN_EVERY) {
+            self.added.clone_from(&config.added_games);
             self.front = front;
             self.processes = win::processes();
             self.running = self.detector.running(&self.processes, &config);
@@ -422,7 +438,7 @@ impl Engine {
                 self.encoder = None;
             }
             log::error("recording interrupted", &error);
-            self.message(tf("Aufnahme unterbrochen: {0}", &[&error]));
+            self.failed(tf("Aufnahme unterbrochen: {0}", &[&error]));
             self.retry_at = Instant::now() + Duration::from_secs(if at_once { 30 } else { 5 });
         }
         if self.writing.load(Ordering::SeqCst) > 0 {
@@ -458,7 +474,7 @@ impl Engine {
             }
             Err(error) => {
                 log::error("ffmpeg did not start", &error);
-                self.message(tf("ffmpeg konnte nicht gestartet werden: {0}", &[&error]));
+                self.failed(tf("ffmpeg konnte nicht gestartet werden: {0}", &[&error]));
                 self.retry_at = Instant::now() + Duration::from_secs(30);
             }
         }
@@ -492,6 +508,9 @@ impl Engine {
         // Heard and seen right at the key press; only a failure speaks up later.
         if clip && saver.is_ok() {
             sounds::play(&config, Tone::Clip);
+            if config.show_notice && !cfg!(test) {
+                win::flash(t("Clip gespeichert"));
+            }
             self.message(t("Clip wird gespeichert …"));
         }
         thread::spawn(move || {
@@ -512,10 +531,10 @@ impl Engine {
                 state.count(Kind::Clip, result.is_ok());
             }
             state.library_version += 1;
-            state.message = match result {
-                Ok(()) => tf("{0} gespeichert", &[&label]),
-                Err(error) => tf("{0} nicht gespeichert: {1}", &[&label, &error]),
-            };
+            match result {
+                Ok(()) => state.message = tf("{0} gespeichert", &[&label]),
+                Err(error) => state.failure = tf("{0} nicht gespeichert: {1}", &[&label, &error]),
+            }
         });
     }
 
@@ -595,17 +614,17 @@ impl Engine {
             let mut state = shared.lock().unwrap();
             state.count(Kind::Screenshot, result.is_ok());
             state.library_version += 1;
-            state.message = match result {
-                Ok(()) => t("Screenshot gespeichert").into(),
-                Err(error) => tf("Screenshot nicht gespeichert: {0}", &[&error]),
-            };
+            match result {
+                Ok(()) => state.message = t("Screenshot gespeichert").into(),
+                Err(error) => state.failure = tf("Screenshot nicht gespeichert: {0}", &[&error]),
+            }
         });
     }
 
     fn apply(&mut self, config: Config) {
         if let Err(error) = config.save() {
             log::error("settings not saved", &error);
-            self.message(tf("Einstellungen nicht gespeichert: {0}", &[&error]));
+            self.failed(tf("Einstellungen nicht gespeichert: {0}", &[&error]));
         }
         if let Some(recorder) = &self.recorder {
             recorder.set_volumes(&config);
@@ -626,7 +645,7 @@ impl Engine {
                 Ok(()) => self.unsaved = false,
                 Err(error) => {
                     log::error("playtime not saved", &error);
-                    self.message(tf("Spielzeit nicht gespeichert: {0}", &[&error]));
+                    self.failed(tf("Spielzeit nicht gespeichert: {0}", &[&error]));
                 }
             }
         }

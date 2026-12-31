@@ -85,7 +85,7 @@ const MUSIC_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 
 
 /// Name, frames per second, Mbit.
-const PRESETS: [(&str, u32, u32); 3] = [("Niedrig", 30, 10), ("Standard", 60, 30), ("Hoch", 60, 50)];
+pub(super) const PRESETS: [(&str, u32, u32); 3] = [("Niedrig", 30, 10), ("Standard", 60, 30), ("Hoch", 60, 50)];
 
 pub fn length(seconds: u32) -> String {
     match seconds {
@@ -150,7 +150,7 @@ fn length_picker(ui: &mut egui::Ui, salt: usize, seconds: &mut u32) {
             widgets::value(ui, length(*seconds));
             // Steps of five seconds are as fine as the two second parts can cut.
             let before = *seconds;
-            if widgets::slider(ui, seconds, 10..=600, 200.0).changed() {
+            if widgets::slider(ui, seconds, 10..=600, 200.0, t("Länge")).changed() {
                 // Snap onwards, or an arrow key's single step would snap straight back.
                 *seconds = if *seconds > before { seconds.div_ceil(5) * 5 } else { *seconds / 5 * 5 };
             }
@@ -162,7 +162,7 @@ fn length_picker(ui: &mut egui::Ui, salt: usize, seconds: &mut u32) {
 fn volume(ui: &mut egui::Ui, track: &mut Track, level: Option<f32>, width: f32) {
     ui.horizontal(|ui| {
         let slider = ui.add_enabled_ui(track.enabled, |ui| {
-            widgets::slider(ui, &mut track.volume, 0..=200, width).on_hover_text(t("Lautstärke nur in ClipCinder"))
+            widgets::slider(ui, &mut track.volume, 0..=200, width, &format!("{}: {}", t("Lautstärke"), track.name)).on_hover_text(t("Lautstärke nur in ClipCinder"))
         });
         if let Some(level) = level.filter(|_| track.enabled) {
             let rect = slider.inner.rect;
@@ -247,7 +247,9 @@ impl Settings {
         ui.horizontal(|ui| {
             for (name, fps, bitrate) in PRESETS {
                 let selected = (draft.fps, draft.bitrate_mbit) == (fps, bitrate);
-                if ui.add(egui::Button::new(t(name)).selected(selected).min_size(egui::vec2(96.0, 28.0))).clicked() {
+                let edge = egui::Stroke::new(1.0, if selected { theme::TEXT } else { theme::LINE });
+                let preset = egui::Button::new(t(name)).selected(selected).stroke(edge).min_size(egui::vec2(96.0, 28.0));
+                if ui.add(preset).clicked() {
                     (draft.fps, draft.bitrate_mbit) = (fps, bitrate);
                 }
             }
@@ -332,7 +334,8 @@ impl Settings {
                 row.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        widgets::switch(ui, &mut track.enabled, t("Spur aufnehmen")).on_hover_text(t("Spur aufnehmen"));
+                        let record = format!("{}: {}", t("Spur aufnehmen"), track.name);
+                        widgets::switch(ui, &mut track.enabled, &record).on_hover_text(t("Spur aufnehmen"));
                         ui.add_sized([20.0, 20.0], egui::Label::new(theme::icon(source_icon(&track.source))));
                         let name = egui::TextEdit::singleline(&mut track.name).desired_width(110.0).hint_text(t("Name"));
                         ui.add(name.margin(egui::vec2(8.0, 7.0)));
@@ -448,7 +451,7 @@ impl Settings {
                 }
             }
         });
-        let width = (ui.available_width() - 44.0).clamp(80.0, 220.0);
+        let width = (ui.available_width() - 44.0).clamp(80.0, 320.0);
         match source {
             Source::Desktop(device) => device_picker(ui, ("device", index), device, &self.choices.outputs, width),
             Source::Microphone(device) => device_picker(ui, ("device", index), device, &self.choices.inputs, width),
@@ -467,7 +470,10 @@ impl Settings {
                 });
             }
             Source::Game => {
-                ui.label(theme::muted(t("wird erkannt")).size(12.0));
+                ui.scope(|ui| {
+                    ui.set_max_width(width);
+                    ui.add(egui::Label::new(theme::muted(t("wird erkannt")).size(12.0)).truncate());
+                });
             }
             Source::Music => self.music_picker(ui, index, picked),
             // Never in the list: it only exists while recording into one track.
@@ -552,7 +558,7 @@ impl Settings {
             widgets::setting(ui, t("Speicherlimit"), t("Aus: Es wird nichts von selbst gelöscht."), |ui| {
                 let limit = draft.storage_limit_gb;
                 widgets::value(ui, if limit == 0 { t("aus").into() } else { format!("{limit} GB") });
-                widgets::slider(ui, &mut draft.storage_limit_gb, 0..=500, 200.0);
+                widgets::slider(ui, &mut draft.storage_limit_gb, 0..=500, 200.0, t("Speicherlimit"));
             });
             if draft.storage_limit_gb > 0 {
                 ui.label(
@@ -706,14 +712,14 @@ fn read_backup(file: &Path, draft: &Config, shared: &Shared) {
         playtime.rename(from, to);
     }
     let saved = read.then(|| playtime.save());
-    state.message = match saved {
-        None => t("Diese Datei ist keine Sicherung von ClipCinder.").into(),
-        Some(Ok(())) => t("Spielzeit eingelesen.").into(),
+    match saved {
+        None => state.failure = t("Diese Datei ist keine Sicherung von ClipCinder.").into(),
+        Some(Ok(())) => state.message = t("Spielzeit eingelesen.").into(),
         Some(Err(error)) => {
             crate::log::error("imported playtime not saved", &error);
-            tf("Spielzeit nicht gespeichert: {0}", &[&error])
+            state.failure = tf("Spielzeit nicht gespeichert: {0}", &[&error]);
         }
-    };
+    }
 }
 
 /// Puts the backup folder on the clipboard, with today's copy in it. Says what happened.
@@ -741,18 +747,18 @@ fn clips(ui: &mut egui::Ui, draft: &mut Config, taken_keys: &str) {
             ui.colored_label(theme::ACCENT, taken_keys);
         }
         widgets::setting(ui, t("Clip"), t("Die letzten Sekunden speichern."), |ui| {
-            length_picker(ui, 0, &mut draft.clip_seconds);
-            widgets::key_field(ui, "clip", &mut draft.hotkey);
+            widgets::key_field(ui, "clip", &mut draft.hotkey, t("Clip speichern"));
         });
+        widgets::setting(ui, t("Länge"), "", |ui| length_picker(ui, 0, &mut draft.clip_seconds));
         let mut removed = None;
         for (index, extra) in draft.clip_keys.iter_mut().enumerate() {
             widgets::setting(ui, t("Weitere Länge"), "", |ui| {
                 if theme::icon_button(ui, theme::icon::REMOVE, t("Taste entfernen")).clicked() {
                     removed = Some(index);
                 }
-                length_picker(ui, index + 1, &mut extra.seconds);
-                widgets::key_field(ui, ("clip-extra", index), &mut extra.hotkey);
+                widgets::key_field(ui, ("clip-extra", index), &mut extra.hotkey, t("Weitere Länge"));
             });
+            widgets::setting(ui, t("Länge"), "", |ui| length_picker(ui, index + 1, &mut extra.seconds));
         }
         if let Some(index) = removed {
             draft.clip_keys.remove(index);
@@ -761,16 +767,20 @@ fn clips(ui: &mut egui::Ui, draft: &mut Config, taken_keys: &str) {
         {
             draft.clip_keys.push(ClipKey { hotkey: String::new(), seconds: 30 });
         }
+        let title = t("Beim Speichern im Spiel einblenden");
+        widgets::setting(ui, title, t("Im exklusiven Vollbild ist davon nichts zu sehen."), |ui| {
+            widgets::switch(ui, &mut draft.show_notice, title);
+        });
     });
     theme::section(ui, t("Aufnahme"), |ui| {
         widgets::setting(ui, t("Aufnahme starten und stoppen"), t("Alles dazwischen wird ein Video."), |ui| {
-            widgets::key_field(ui, "record", &mut draft.record_hotkey);
+            widgets::key_field(ui, "record", &mut draft.record_hotkey, t("Aufnahme starten und stoppen"));
         });
         widgets::setting(ui, t("Lesezeichen"), t("Markiert eine Stelle, die du wiederfinden willst."), |ui| {
-            widgets::key_field(ui, "bookmark", &mut draft.bookmark_hotkey);
+            widgets::key_field(ui, "bookmark", &mut draft.bookmark_hotkey, t("Lesezeichen"));
         });
         widgets::setting(ui, t("Screenshot"), "", |ui| {
-            widgets::key_field(ui, "screenshot", &mut draft.screenshot_hotkey);
+            widgets::key_field(ui, "screenshot", &mut draft.screenshot_hotkey, t("Screenshot"));
         });
         theme::divider(ui);
         for (title, explanation, value) in [
@@ -833,7 +843,7 @@ fn tone_row(ui: &mut egui::Ui, tone: Tone, title: &str, id: &mut String, percent
         let text = if silent { "–".into() } else { format!("{percent} %") };
         ui.add_sized([44.0, 20.0], egui::Label::new(theme::muted(text).size(12.0)));
         let slider = ui.add_enabled_ui(id != sounds::NONE, |ui| {
-            widgets::slider(ui, percent, 0..=100, 110.0).on_hover_text(t("Lautstärke dieses Tons"))
+            widgets::slider(ui, percent, 0..=100, 110.0, t("Lautstärke dieses Tons")).on_hover_text(t("Lautstärke dieses Tons"))
         });
         let slider = slider.inner;
         // Once at the end of a drag, not on every step of it.
@@ -879,11 +889,11 @@ fn quality(ui: &mut egui::Ui, draft: &mut Config) {
         });
         widgets::setting(ui, t("Bilder pro Sekunde"), "", |ui| {
             widgets::value(ui, draft.fps.to_string());
-            widgets::slider(ui, &mut draft.fps, 30..=144, 220.0);
+            widgets::slider(ui, &mut draft.fps, 30..=144, 220.0, "FPS");
         });
         widgets::setting(ui, t("Bitrate"), "", |ui| {
             widgets::value(ui, format!("{} Mbit/s", draft.bitrate_mbit));
-            widgets::slider(ui, &mut draft.bitrate_mbit, 8..=100, 220.0);
+            widgets::slider(ui, &mut draft.bitrate_mbit, 8..=100, 220.0, "Mbit/s");
         });
     });
     theme::section(ui, t("Bildschirm"), |ui| {
@@ -910,7 +920,7 @@ fn quality(ui: &mut egui::Ui, draft: &mut Config) {
         });
         widgets::setting(ui, t("Ton-Ausgleich"), t("Kommt der Ton nach dem Bild, erhöhen, sonst verringern."), |ui| {
             widgets::value(ui, format!("{} ms", draft.audio_lead_ms));
-            widgets::slider(ui, &mut draft.audio_lead_ms, 0..=1000, 220.0);
+            widgets::slider(ui, &mut draft.audio_lead_ms, 0..=1000, 220.0, t("Ton-Ausgleich"));
         });
     });
 }
